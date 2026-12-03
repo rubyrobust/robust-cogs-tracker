@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v13 · agreed prices</div>
+<div id="verbadge">v15 · unit costs</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -442,6 +442,7 @@ const num = v => {
   const n = parseFloat(v);
   return isNaN(n) ? 0 : n;
 };
+const isLiveSku = s => !['archived', 'discontinued'].includes((s.status || ''));
 const SINGLE_LINE_SUPPLIERS = ['ECOMMOPS']; // Ecommops = one total supplier-quote line; everyone else = full BOM
 
 // Cold-start retry: Supabase free tier can pause; retry a couple of times before surfacing an error.
@@ -705,7 +706,7 @@ async function exportCurrentCosts(includeArchived) {
     year: 'numeric'
   }) : 'none loaded';
   const rows = [];
-  skus.filter(s => includeArchived || (s.status || '') !== 'archived').forEach(s => {
+  skus.filter(s => (s.status || '') !== 'discontinued' && (includeArchived || (s.status || '') !== 'archived')).forEach(s => {
     const mine = configs.filter(c => c.sku_id === s.id && c.active !== false);
     const fr = freightBySku[s.sku_code];
     if (!mine.length) {
@@ -1046,7 +1047,7 @@ function Tracker({
   const catRank = k => CAT_PRIORITY[k] != null ? CAT_PRIORITY[k] : 5;
   const categories = useMemo(() => {
     const set = {};
-    skus.filter(s => (s.status || '') !== 'archived').forEach(s => {
+    skus.filter(isLiveSku).forEach(s => {
       const k = (s.category || 'UNCATEGORISED').toUpperCase();
       set[k] = set[k] || {
         total: 0,
@@ -1058,7 +1059,7 @@ function Tracker({
     return Object.entries(set).sort((a, b) => catRank(a[0]) - catRank(b[0]) || b[1].total - a[1].total);
   }, [skus, skuMeta]);
   const visibleSkus = useMemo(() => {
-    let list = showArchived ? skus : skus.filter(s => (s.status || '') !== 'archived');
+    let list = skus.filter(s => (s.status || '') !== 'discontinued' && (showArchived || (s.status || '') !== 'archived'));
     if (category) list = list.filter(s => (s.category || 'UNCATEGORISED').toUpperCase() === category);
     if (missingOnly) list = list.filter(s => skuMeta[s.id]?.missing);
     if (search.trim()) {
@@ -1081,7 +1082,7 @@ function Tracker({
   }, "Dashboard"), /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'costs',
     onClick: () => setView('costs')
-  }, "Recipes & costs"), /*#__PURE__*/React.createElement(TopTab, {
+  }, "Unit costs"), /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'insights',
     onClick: () => setView('insights')
   }, "Insights"), /*#__PURE__*/React.createElement(TopTab, {
@@ -1096,7 +1097,10 @@ function Tracker({
   }, "Agreed prices", agreedDiffer > 0 && /*#__PURE__*/React.createElement(Badge, {
     tone: "error",
     className: "ml-2"
-  }, agreedDiffer)), canApprove && /*#__PURE__*/React.createElement(TopTab, {
+  }, agreedDiffer)), RC(TopTab, {
+    active: view === 'discontinued',
+    onClick: () => setView('discontinued')
+  }, "Discontinued", skus.filter(x => x.status === 'discontinued').length > 0 && RC(Badge, { className: "ml-2" }, skus.filter(x => x.status === 'discontinued').length)), canApprove && /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'approvals',
     onClick: () => setView('approvals')
   }, "Approvals", totalPending > 0 && /*#__PURE__*/React.createElement(Badge, {
@@ -1133,7 +1137,7 @@ function Tracker({
     stores: stores,
     storeId: storeId,
     setStoreId: setStoreId,
-    skus: skus,
+    skus: skus.filter(isLiveSku),
     configsBySku: configsBySku,
     cogsByConfig: cogsByConfig,
     pendingByConfig: pendingByConfig,
@@ -1157,11 +1161,17 @@ function Tracker({
   }), showPw && RC(ChangePasswordModal, {
     onClose: () => setShowPw(false)
   }), view === 'insights' && /*#__PURE__*/React.createElement(Insights, {
-    skus: skus,
+    skus: skus.filter(isLiveSku),
     configsBySku: configsBySku,
     cogsByConfig: cogsByConfig,
     storeName: (stores.find(s => s.id === storeId) || {}).name
-  }), view === 'landed' && /*#__PURE__*/React.createElement(LandedMargin, null), view === 'simulator' && /*#__PURE__*/React.createElement(MarginSimulator, null), view === 'agreed' && RC(AgreedPrices, {
+  }), view === 'landed' && /*#__PURE__*/React.createElement(LandedMargin, null), view === 'simulator' && /*#__PURE__*/React.createElement(MarginSimulator, null), view === 'discontinued' && RC(DiscontinuedSkus, {
+    skus: skus,
+    configsBySku: configsBySku,
+    cogsByConfig: cogsByConfig,
+    onOpenRecipe: openRecipe,
+    storeName: ((stores.find(x => x.id === storeId) || {}).name) || ''
+  }), view === 'agreed' && RC(AgreedPrices, {
     rows: agreed,
     loading: agreedLoading,
     err: agreedErr,
@@ -1190,7 +1200,7 @@ function Tracker({
     className: "w-full flex justify-between items-center px-3 py-2 mb-1 disp text-sm font-semibold " + (!category ? "bg-ink text-bone" : "bg-white border border-line")
   }, /*#__PURE__*/React.createElement("span", null, "All"), /*#__PURE__*/React.createElement("span", {
     className: "num text-xs"
-  }, skus.filter(s => showArchived || (s.status || '') !== 'archived').length)), categories.map(([k, v]) => /*#__PURE__*/React.createElement("button", {
+  }, skus.filter(s => (s.status || '') !== 'discontinued' && (showArchived || (s.status || '') !== 'archived')).length)), categories.map(([k, v]) => /*#__PURE__*/React.createElement("button", {
     key: k,
     onClick: () => setCategory(k),
     className: "w-full flex justify-between items-center px-3 py-2 mb-1 disp text-sm font-semibold " + (category === k ? "bg-ink text-bone" : "bg-white border border-line")
@@ -1818,7 +1828,7 @@ function Editor({
 }) {
   const canApprove = !!profile.can_approve;
   const config = configs.find(c => c.id === selConfigId) || configs[0];
-  const isSingleLine = config && SINGLE_LINE_SUPPLIERS.includes((config.supplier_code || '').toUpperCase());
+  const isSingleLine = !!config; // v14: BoM removed, every supplier config is one unit cost
   const [tab, setTab] = useState('recipe'); // recipe | history | pending
   const [lines, setLines] = useState(null); // draft
   const [orig, setOrig] = useState(null); // snapshot for old_cost + dirty check
@@ -1932,6 +1942,20 @@ function Editor({
       cost: '',
       fx: num(fxHeader)
     });
+  };
+  const addUnitLine = () => {
+    const name = 'Unit cost (supplier quote)';
+    const existing = components.find(c => c.name.toLowerCase() === name.toLowerCase());
+    setLines(ls => [...ls, {
+      id: 'new_' + Math.random().toString(36).slice(2),
+      component_id: existing?.id || null,
+      name,
+      unit_cost: 0,
+      fx: num(fxHeader) || 0.92,
+      is_included: true,
+      is_new: true,
+      remove: false
+    }]);
   };
   const fxWarn = r => Math.abs(num(r.fx) - num(fxHeader)) > num(fxHeader) * 0.2;
   const save = async () => {
@@ -2142,7 +2166,7 @@ function Editor({
     id: "recipe",
     tab: tab,
     setTab: setTab
-  }, "Recipe"), /*#__PURE__*/React.createElement(RecipeTab, {
+  }, "Unit cost"), /*#__PURE__*/React.createElement(RecipeTab, {
     id: "history",
     tab: tab,
     setTab: setTab
@@ -2155,9 +2179,7 @@ function Editor({
     className: "ml-1"
   }, pendRows.length))), loading && /*#__PURE__*/React.createElement("div", {
     className: "text-metal disp py-10 text-center"
-  }, "Loading recipe…"), !loading && tab === 'recipe' && /*#__PURE__*/React.createElement("div", null, isSingleLine && /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-slateblue bg-slateblue/5 border border-slateblue/20 px-3 py-2 mb-3"
-  }, config.supplier_code, " is a single total supplier-quote line — no component breakdown."), /*#__PURE__*/React.createElement("div", {
+  }, "Loading unit cost…"), !loading && tab === 'recipe' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "bg-navy text-bone flex items-center justify-between px-4 py-2 text-sm"
   }, /*#__PURE__*/React.createElement("span", {
     className: "disp font-semibold tracking-wide"
@@ -2174,7 +2196,7 @@ function Editor({
     className: "disp text-xs bg-bone text-ink px-2 py-1"
   }, "Apply"))), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-[1fr,110px,90px,90px,28px] gap-2 px-4 py-2 text-[10px] disp text-metal border-b border-line"
-  }, /*#__PURE__*/React.createElement("span", null, "Component"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, "Cost"), /*#__PURE__*/React.createElement("span", {
     className: "text-right"
   }, "USD"), /*#__PURE__*/React.createElement("span", {
     className: "text-center"
@@ -2224,7 +2246,12 @@ function Editor({
     }),
     className: "text-metal hover:text-error",
     title: "Remove"
-  }, "✕") : /*#__PURE__*/React.createElement("span", null))), !isSingleLine && /*#__PURE__*/React.createElement("div", {
+  }, "✕") : /*#__PURE__*/React.createElement("span", null))), isSingleLine && (lines || []).filter(r => !r.remove).length === 0 && /*#__PURE__*/React.createElement("div", {
+    className: "px-4 py-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: addUnitLine,
+    className: "disp text-xs border border-ink px-3 py-1.5 hover:bg-ink hover:text-bone"
+  }, "+ Add unit cost")), !isSingleLine && /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-[1fr,110px,90px,90px,28px] gap-2 px-4 py-2 items-center bg-imgbg"
   }, /*#__PURE__*/React.createElement("input", {
     list: "complist",
@@ -2273,7 +2300,7 @@ function Editor({
     className: "flex justify-between items-end px-4 py-4 border-t-2 border-ink mt-1"
   }, /*#__PURE__*/React.createElement("div", {
     className: "disp text-xs text-metal"
-  }, "Total COGS · ", totals.incCount, " of ", totals.count, " components"), /*#__PURE__*/React.createElement("div", {
+  }, "Total unit cost"), /*#__PURE__*/React.createElement("div", {
     className: "text-right"
   }, /*#__PURE__*/React.createElement("span", {
     className: "num text-metal text-sm line-through mr-2"
@@ -4196,7 +4223,7 @@ function MarginSimulator() {
         (sk || []).forEach(s => {
           if (byId[s.id] != null) byCode[s.sku_code] = byId[s.id];
         });
-        setSkus((sk || []).filter(s => (s.status || '') !== 'archived'));
+        setSkus((sk || []).filter(isLiveSku));
         setCogsUsdBySku(byCode);
         setFreight(fr || []);
         setProviders(pv || []);
@@ -4944,7 +4971,7 @@ function AgreedPrices({ rows, loading, err, canApprove, onChanged, filter, setFi
         RC('div', null,
           RC('div', { className: "text-[10px] disp font-bold tracking-widest text-metal mb-1" }, "CONCEPT GLOBAL"),
           RC('h1', { className: "disp text-4xl font-bold tracking-tight leading-none" }, "Agreed prices"),
-          RC('div', { className: "text-xs text-metal mt-2 max-w-xl" }, "One agreed unit cost per SKU, in USD, dated. Each is checked against the recipe total in Recipes & costs for the same supplier.")),
+          RC('div', { className: "text-xs text-metal mt-2 max-w-xl" }, "One agreed unit cost per SKU, in USD, dated. Each is checked against the unit cost in Unit costs for the same supplier.")),
         RC('div', { className: "flex gap-2 items-center" },
           RC(ExportButton, {
             label: "Agreed prices CSV",
@@ -5010,7 +5037,7 @@ function AgreedPrices({ rows, loading, err, canApprove, onChanged, filter, setFi
             RC('tr', { className: "border-t border-line cursor-pointer hover:bg-imgbg", onClick: () => toggle(r.sku_code) },
               RC('td', { className: "px-3 py-2" },
                 RC('div', { className: "disp font-semibold" }, r.sku_code),
-                RC('div', { className: "text-xs text-metal" }, r.product_title ? (r.product_title + (r.variant_title ? ' · ' + r.variant_title : '')) : '—', r.sku_status === 'archived' && RC('span', { className: "ml-2" }, RC(Badge, null, "archived")))),
+                RC('div', { className: "text-xs text-metal" }, r.product_title ? (r.product_title + (r.variant_title ? ' · ' + r.variant_title : '')) : '—', (r.sku_status === 'archived' || r.sku_status === 'discontinued') && RC('span', { className: "ml-2" }, RC(Badge, null, r.sku_status)))),
               RC('td', { className: "px-3 py-2" }, r.supplier_code || RC('span', { className: "text-metal" }, "—")),
               RC('td', { className: "px-3 py-2 num text-right" },
                 RC('div', { className: "font-semibold" }, USD4(r.agreed_cost_usd)),
@@ -5032,17 +5059,81 @@ function AgreedPrices({ rows, loading, err, canApprove, onChanged, filter, setFi
                       RC('span', { className: "text-metal" }, fmtAgreedDate(h.effective_from) + ' → ' + (h.effective_to ? fmtAgreedDate(h.effective_to) : 'current')),
                       RC('span', { className: "text-metal" }, [h.supplier_code, h.set_by_name, h.note].filter(Boolean).join(' · '))))),
                   RC('div', null,
-                    RC('div', { className: labelCls }, "TRACKER RECIPE TOTALS"),
-                    RC('div', { className: "text-xs" }, r.all_boms || "No recipes for this SKU"),
+                    RC('div', { className: labelCls }, "TRACKER UNIT COSTS"),
+                    RC('div', { className: "text-xs" }, r.all_boms || "No unit costs for this SKU"),
                     r.check_status === 'no_config' && RC('div', { className: "text-xs text-metal mt-1" }, "The agreed cost is from " + (r.supplier_code || 'no supplier') + ", but the tracker has no active recipe for that supplier."),
                     r.check_status === 'not_in_tracker' && RC('div', { className: "text-xs text-metal mt-1" }, "No Concept Global SKU with this code. Add it, or check the code in the sheet.")),
                   RC('div', { className: "flex flex-col gap-2 items-start" },
                     canApprove && RC('button', { onClick: e => { e.stopPropagation(); startForm(r); const sc = e.currentTarget.closest('.overflow-auto'); if (sc) sc.scrollTo(0, 0); }, className: "disp text-xs border border-ink px-3 py-1.5 hover:bg-ink hover:text-bone" }, "Change price"),
-                    hasSku(r.sku_code) && RC('button', { onClick: e => { e.stopPropagation(); onOpenRecipe(r.sku_code, r.supplier_code); }, className: "disp text-xs border border-line bg-white px-3 py-1.5 hover:bg-imgbg" }, "Open recipe")))))
+                    hasSku(r.sku_code) && RC('button', { onClick: e => { e.stopPropagation(); onOpenRecipe(r.sku_code, r.supplier_code); }, className: "disp text-xs border border-line bg-white px-3 py-1.5 hover:bg-imgbg" }, "Open unit cost")))))
           );
         })))
       ,
       rows.length > 0 && shown.length === 0 && RC('div', { className: "text-metal disp py-8 text-center" }, "Nothing matches this filter.")));
+}
+
+/* =====================================================================
+   v14: Discontinued SKUs — read-only view of what each discontinued SKU
+   cost, per supplier, so the unit cost is still available if needed.
+   ===================================================================== */
+function DiscontinuedSkus({ skus, configsBySku, cogsByConfig, onOpenRecipe, storeName }) {
+  const [search, setSearch] = useState('');
+  const rows = useMemo(() => {
+    const out = [];
+    skus.filter(s => s.status === 'discontinued').forEach(s => {
+      const cfgs = configsBySku[s.id] || [];
+      if (!cfgs.length) out.push({ sku: s, supplier: '', usd: null });
+      cfgs.forEach(c => {
+        const v = cogsByConfig[c.id];
+        const usd = v ? Number(v.total_cogs_usd) : null;
+        out.push({ sku: s, supplier: c.supplier_code || '', usd: usd && usd > 0 ? usd : null });
+      });
+    });
+    return out.sort((a, b) => (a.sku.product_title || '').localeCompare(b.sku.product_title || '') || (a.sku.sku_code || '').localeCompare(b.sku.sku_code || '') || a.supplier.localeCompare(b.supplier));
+  }, [skus, configsBySku, cogsByConfig]);
+  const shown = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(r => [r.sku.sku_code, r.sku.product_title, r.sku.variant_title, r.supplier].some(x => (x || '').toLowerCase().includes(q)));
+  }, [rows, search]);
+  const csvCols = [
+    { label: 'sku_code', get: r => r.sku.sku_code },
+    { label: 'product', get: r => r.sku.product_title },
+    { label: 'variant', get: r => r.sku.variant_title },
+    { label: 'supplier', get: r => r.supplier },
+    { label: 'unit_cost_usd', get: r => r.usd == null ? '' : r.usd.toFixed(2) }
+  ];
+  const count = new Set(rows.map(r => r.sku.id)).size;
+  return RC('div', { className: "flex-1 overflow-auto bg-bone" },
+    RC('div', { className: "max-w-6xl mx-auto px-6 py-8 w-full" },
+      RC('div', { className: "flex items-end justify-between mb-6" },
+        RC('div', null,
+          RC('div', { className: "text-[10px] disp font-bold tracking-widest text-metal mb-1" }, (storeName || '').toUpperCase()),
+          RC('h1', { className: "disp text-4xl font-bold tracking-tight leading-none" }, "Discontinued SKUs"),
+          RC('div', { className: "text-xs text-metal mt-2 max-w-xl" }, count + " discontinued SKUs. They are hidden from Unit costs, the dashboard and the margin simulator. The last unit cost per supplier is kept here for reference.")),
+        RC(ExportButton, {
+          label: "Discontinued CSV",
+          title: "Download the list with unit costs",
+          run: () => { downloadCSV('discontinued-skus-{date}.csv', csvCols, shown); return shown.length; }
+        })),
+      RC('div', { className: "mb-3" },
+        RC('input', { className: "border border-line bg-white px-3 py-1.5 text-sm w-72", placeholder: "Search SKU, product, supplier", value: search, onChange: e => setSearch(e.target.value) })),
+      rows.length === 0 && RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal" }, "No discontinued SKUs in this store."),
+      shown.length > 0 && RC('table', { className: "w-full text-sm border border-line bg-white" },
+        RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" },
+          RC('tr', null,
+            RC('th', { className: "text-left px-3 py-2" }, "SKU"),
+            RC('th', { className: "text-left px-3 py-2" }, "Product"),
+            RC('th', { className: "text-left px-3 py-2" }, "Supplier"),
+            RC('th', { className: "text-right px-3 py-2" }, "Unit cost (USD)"),
+            RC('th', { className: "px-3 py-2" }))),
+        RC('tbody', null, shown.map((r, i) => RC('tr', { key: r.sku.id + '|' + r.supplier + '|' + i, className: "border-t border-line" },
+          RC('td', { className: "px-3 py-2 disp font-semibold" }, r.sku.sku_code),
+          RC('td', { className: "px-3 py-2 text-xs text-metal" }, (r.sku.product_title || '—') + (r.sku.variant_title ? ' · ' + r.sku.variant_title : '')),
+          RC('td', { className: "px-3 py-2" }, r.supplier || RC('span', { className: "text-metal" }, "—")),
+          RC('td', { className: "px-3 py-2 num text-right" }, r.usd == null ? RC('span', { className: "text-metal" }, "no cost") : USD4(r.usd)),
+          RC('td', { className: "px-3 py-2 text-right" }, r.supplier && RC('button', { onClick: () => onOpenRecipe(r.sku.sku_code, r.supplier), className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-imgbg" }, "Open")))))),
+      shown.length === 0 && rows.length > 0 && RC('div', { className: "text-metal disp py-8 text-center" }, "Nothing matches this search.")));
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
