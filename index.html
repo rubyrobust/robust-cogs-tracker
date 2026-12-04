@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v15 · unit costs</div>
+<div id="verbadge">v16 · side by side</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1290,12 +1290,10 @@ function Tracker({
     onCancel: () => setShowNewProduct(false)
   })), !showNewProduct && !selSkuId && /*#__PURE__*/React.createElement("div", {
     className: "h-full flex items-center justify-center text-metal disp"
-  }, "Select a product to edit its cost recipe."), !showNewProduct && selSkuId && /*#__PURE__*/React.createElement(Editor, {
-    key: selConfigId || selSkuId,
+  }, "Select a product to edit its cost recipe."), !showNewProduct && selSkuId && /*#__PURE__*/React.createElement(SkuCosts, {
+    key: selSkuId,
     sku: skus.find(s => s.id === selSkuId),
     configs: configsBySku[selSkuId] || [],
-    selConfigId: selConfigId,
-    onSelectConfig: setSelConfigId,
     profile: profile,
     onSaved: () => loadStore(storeId)
   }))));
@@ -1816,18 +1814,41 @@ function Badge({
 }
 
 /* ============================================================
-   EDITOR
+   SKU PAGE (v16): every supplier for the SKU side by side.
+   Each column is its own Editor, so save, history and approvals
+   work per supplier exactly as before.
+   ============================================================ */
+const supplierRank = c => /ecom/i.test(c.supplier_code || '') ? 0 : /kobe/i.test(c.supplier_code || '') ? 1 : 2;
+const fmtUpdated = d => d ? new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+function SkuCosts({ sku, configs, profile, onSaved }) {
+  const sorted = [...configs].sort((a, b) => supplierRank(a) - supplierRank(b) || (a.supplier_code || '').localeCompare(b.supplier_code || ''));
+  return RC('div', { className: "p-6" },
+    RC('div', { className: "flex justify-between items-start mb-4 gap-4" },
+      RC('div', null,
+        RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
+        RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
+        RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code)),
+      RC('button', {
+        onClick: async () => {
+          try { await sb.from('skus').update({ is_pinned: !sku.is_pinned }).eq('id', sku.id); onSaved && onSaved(); }
+          catch (e) { alert('Could not update pin: ' + (e.message || '')); }
+        },
+        className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
+      }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard')),
+    !sorted.length && RC('div', { className: "text-metal" }, "No supplier config for this product yet."),
+    RC('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 20, alignItems: 'start', maxWidth: sorted.length < 2 ? 640 : sorted.length * 640 } },
+      sorted.map(c => RC(Editor, { key: c.id, sku, config: c, profile, onSaved }))));
+}
+/* ============================================================
+   EDITOR (one supplier)
    ============================================================ */
 function Editor({
   sku,
-  configs,
-  selConfigId,
-  onSelectConfig,
+  config,
   profile,
   onSaved
 }) {
   const canApprove = !!profile.can_approve;
-  const config = configs.find(c => c.id === selConfigId) || configs[0];
   const isSingleLine = !!config; // v14: BoM removed, every supplier config is one unit cost
   const [tab, setTab] = useState('recipe'); // recipe | history | pending
   const [lines, setLines] = useState(null); // draft
@@ -2129,38 +2150,10 @@ function Editor({
     }
     setSaving(false);
   };
-  if (!config) return /*#__PURE__*/React.createElement("div", {
-    className: "p-8 text-metal"
-  }, "No supplier config for this product yet.");
-  return /*#__PURE__*/React.createElement("div", {
-    className: "p-6 max-w-4xl"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex justify-between items-start mb-3"
-  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
-    className: "disp text-2xl font-bold tracking-tight leading-none"
-  }, sku?.product_title), /*#__PURE__*/React.createElement("div", {
-    className: "text-metal text-sm"
-  }, sku?.variant_title), /*#__PURE__*/React.createElement("div", {
-    className: "text-[11px] text-metal/70 num"
-  }, sku?.sku_code)), /*#__PURE__*/React.createElement("button", {
-    onClick: async () => {
-      try {
-        await sb.from('skus').update({
-          is_pinned: !sku.is_pinned
-        }).eq('id', sku.id);
-        onSaved && onSaved();
-      } catch (e) {
-        alert('Could not update pin: ' + (e.message || ''));
-      }
-    },
-    className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
-  }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard')), /*#__PURE__*/React.createElement("div", {
-    className: "flex gap-2 mb-4"
-  }, configs.map(c => /*#__PURE__*/React.createElement("button", {
-    key: c.id,
-    onClick: () => onSelectConfig(c.id),
-    className: "disp text-xs font-semibold px-4 py-2 " + (c.id === config.id ? "bg-ink text-bone" : "bg-white border border-line text-ink")
-  }, c.supplier_code || c.supplier_name))), /*#__PURE__*/React.createElement("div", {
+  return RC('div', { className: "border border-line bg-white p-4 min-w-0" },
+    RC('div', { className: "flex justify-between items-baseline gap-3 mb-3" },
+      RC('h2', { className: "disp text-lg font-bold" }, config.supplier_name || config.supplier_code),
+      RC('span', { className: "text-xs text-metal" }, "Last updated ", RC('b', { className: "num" }, fmtUpdated(config.unit_cost_updated_on)))), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-5 border-b border-line mb-4"
   }, /*#__PURE__*/React.createElement(RecipeTab, {
     id: "recipe",
@@ -2180,7 +2173,7 @@ function Editor({
   }, pendRows.length))), loading && /*#__PURE__*/React.createElement("div", {
     className: "text-metal disp py-10 text-center"
   }, "Loading unit cost…"), !loading && tab === 'recipe' && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    className: "bg-navy text-bone flex items-center justify-between px-4 py-2 text-sm"
+    className: "bg-navy text-bone flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
   }, /*#__PURE__*/React.createElement("span", {
     className: "disp font-semibold tracking-wide"
   }, "USD → EUR"), /*#__PURE__*/React.createElement("span", {
@@ -2195,16 +2188,16 @@ function Editor({
     onClick: applyRateToAll,
     className: "disp text-xs bg-bone text-ink px-2 py-1"
   }, "Apply"))), /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-[1fr,110px,90px,90px,28px] gap-2 px-4 py-2 text-[10px] disp text-metal border-b border-line"
+    className: "grid grid-cols-[1fr,100px,70px,80px] gap-2 px-2 py-2 text-[10px] disp text-metal border-b border-line"
   }, /*#__PURE__*/React.createElement("span", null, "Cost"), /*#__PURE__*/React.createElement("span", {
     className: "text-right"
   }, "USD"), /*#__PURE__*/React.createElement("span", {
     className: "text-center"
   }, "FX"), /*#__PURE__*/React.createElement("span", {
     className: "text-right"
-  }, "EUR"), /*#__PURE__*/React.createElement("span", null)), (lines || []).filter(r => !r.remove).map(r => /*#__PURE__*/React.createElement("div", {
+  }, "EUR")), (lines || []).filter(r => !r.remove).map(r => /*#__PURE__*/React.createElement("div", {
     key: r.id,
-    className: "grid grid-cols-[1fr,110px,90px,90px,28px] gap-2 px-4 py-2 items-center border-b border-line " + (r.is_included ? '' : 'opacity-45')
+    className: "grid grid-cols-[1fr,100px,70px,80px] gap-2 px-2 py-2 items-center border-b border-line " + (r.is_included ? '' : 'opacity-45')
   }, /*#__PURE__*/React.createElement("label", {
     className: "flex items-center gap-2 min-w-0"
   }, !isSingleLine && /*#__PURE__*/React.createElement("input", {
@@ -2216,7 +2209,7 @@ function Editor({
     className: "w-4 h-4 accent-ink"
   }), /*#__PURE__*/React.createElement("span", {
     className: "truncate " + (r.is_included ? '' : 'line-through')
-  }, r.name, r.is_new && /*#__PURE__*/React.createElement(Badge, {
+  }, "Unit cost", r.is_new && /*#__PURE__*/React.createElement(Badge, {
     tone: "success",
     className: "ml-2"
   }, "new"))), /*#__PURE__*/React.createElement("div", {
@@ -2235,7 +2228,7 @@ function Editor({
     onChange: e => setLine(r.id, {
       fx: e.target.value
     }),
-    className: "border px-1 py-1 num text-center " + (fxWarn(r) ? 'border-error text-error' : 'border-line'),
+    className: "border px-1 py-1 w-full min-w-0 num text-center " + (fxWarn(r) ? 'border-error text-error' : 'border-line'),
     title: fxWarn(r) ? 'This rate is far from the header rate — check it' : '',
     inputMode: "decimal"
   }), /*#__PURE__*/React.createElement("span", {
@@ -2246,7 +2239,7 @@ function Editor({
     }),
     className: "text-metal hover:text-error",
     title: "Remove"
-  }, "✕") : /*#__PURE__*/React.createElement("span", null))), isSingleLine && (lines || []).filter(r => !r.remove).length === 0 && /*#__PURE__*/React.createElement("div", {
+  }, "✕") : null)), isSingleLine && (lines || []).filter(r => !r.remove).length === 0 && /*#__PURE__*/React.createElement("div", {
     className: "px-4 py-3"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: addUnitLine,
@@ -2303,7 +2296,7 @@ function Editor({
   }, "Total unit cost"), /*#__PURE__*/React.createElement("div", {
     className: "text-right"
   }, /*#__PURE__*/React.createElement("span", {
-    className: "num text-metal text-sm line-through mr-2"
+    className: "num text-2xl font-bold mr-6"
   }, USD(totals.usd)), /*#__PURE__*/React.createElement("span", {
     className: "num text-2xl font-bold"
   }, EUR(totals.eur)), totals.margin != null && /*#__PURE__*/React.createElement("div", {
