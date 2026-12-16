@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v17 · delete SKU</div>
+<div id="verbadge">v18 · discontinue</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1836,6 +1836,19 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         },
         className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
       }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard'),
+        profile.role === 'coo' && RC('button', {
+          onClick: async () => {
+            const off = sku.status === 'discontinued';
+            if (!window.confirm(off ? 'Reactivate ' + sku.sku_code + '? It will be set to active.' : 'Discontinue ' + sku.sku_code + '? Its costs and history are kept, under the Discontinued tab.')) return;
+            try {
+              const { data, error } = await sb.from('skus').update({ status: off ? 'active' : 'discontinued' }).eq('id', sku.id).select('id');
+              if (error) throw error;
+              if (!data || !data.length) throw new Error('Nothing was changed. Reload and try again.');
+              if (off) { onSaved && onSaved(); } else { onDeleted && onDeleted(); }
+            } catch (e) { alert('Could not update status: ' + (e.message || 'unknown error')); }
+          },
+          className: "disp text-xs border border-line px-3 py-2 hover:bg-white"
+        }, sku.status === 'discontinued' ? 'Reactivate' : 'Discontinue'),
         profile.role === 'coo' && RC('button', {
           onClick: async () => {
             const typed = window.prompt('Delete ' + sku.sku_code + ' and its unit costs and history?\nType the SKU code to confirm.');
@@ -5139,7 +5152,7 @@ function DiscontinuedSkus({ skus, configsBySku, cogsByConfig, onOpenRecipe, stor
           RC('td', { className: "px-3 py-2 text-xs text-metal" }, (r.sku.product_title || '—') + (r.sku.variant_title ? ' · ' + r.sku.variant_title : '')),
           RC('td', { className: "px-3 py-2" }, r.supplier || RC('span', { className: "text-metal" }, "—")),
           RC('td', { className: "px-3 py-2 num text-right" }, r.usd == null ? RC('span', { className: "text-metal" }, "no cost") : USD4(r.usd)),
-          RC('td', { className: "px-3 py-2 text-right" }, r.supplier && RC('button', { onClick: () => onOpenRecipe(r.sku.sku_code, r.supplier), className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-imgbg" }, "Open")))))),
+          RC('td', { className: "px-3 py-2 text-right" }, RC('button', { onClick: () => onOpenRecipe(r.sku.sku_code, r.supplier), className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-imgbg" }, "Open")))))),
       shown.length === 0 && rows.length > 0 && RC('div', { className: "text-metal disp py-8 text-center" }, "Nothing matches this search.")));
 }
 
