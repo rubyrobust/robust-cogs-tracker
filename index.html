@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v16 · side by side</div>
+<div id="verbadge">v17 · delete SKU</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1295,7 +1295,8 @@ function Tracker({
     sku: skus.find(s => s.id === selSkuId),
     configs: configsBySku[selSkuId] || [],
     profile: profile,
-    onSaved: () => loadStore(storeId)
+    onSaved: () => loadStore(storeId),
+    onDeleted: () => { setSelSkuId(null); setSelConfigId(null); loadStore(storeId); }
   }))));
 }
 /* ============================================================
@@ -1820,7 +1821,7 @@ function Badge({
    ============================================================ */
 const supplierRank = c => /ecom/i.test(c.supplier_code || '') ? 0 : /kobe/i.test(c.supplier_code || '') ? 1 : 2;
 const fmtUpdated = d => d ? new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
-function SkuCosts({ sku, configs, profile, onSaved }) {
+function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
   const sorted = [...configs].sort((a, b) => supplierRank(a) - supplierRank(b) || (a.supplier_code || '').localeCompare(b.supplier_code || ''));
   return RC('div', { className: "p-6" },
     RC('div', { className: "flex justify-between items-start mb-4 gap-4" },
@@ -1828,13 +1829,26 @@ function SkuCosts({ sku, configs, profile, onSaved }) {
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
         RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code)),
-      RC('button', {
+      RC('div', { className: "flex gap-2" }, RC('button', {
         onClick: async () => {
           try { await sb.from('skus').update({ is_pinned: !sku.is_pinned }).eq('id', sku.id); onSaved && onSaved(); }
           catch (e) { alert('Could not update pin: ' + (e.message || '')); }
         },
         className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
-      }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard')),
+      }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard'),
+        profile.role === 'coo' && RC('button', {
+          onClick: async () => {
+            const typed = window.prompt('Delete ' + sku.sku_code + ' and its unit costs and history?\nType the SKU code to confirm.');
+            if (typed === null) return;
+            if (typed.trim().toUpperCase() !== String(sku.sku_code).toUpperCase()) { alert('The code did not match. Nothing was deleted.'); return; }
+            try {
+              const { error } = await sb.rpc('delete_sku', { p_sku_id: sku.id });
+              if (error) throw error;
+              onDeleted && onDeleted();
+            } catch (e) { alert('Could not delete: ' + (e.message || 'unknown error')); }
+          },
+          className: "disp text-xs border border-error text-error px-3 py-2 hover:bg-error/10"
+        }, 'Delete SKU'))),
     !sorted.length && RC('div', { className: "text-metal" }, "No supplier config for this product yet."),
     RC('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 20, alignItems: 'start', maxWidth: sorted.length < 2 ? 640 : sorted.length * 640 } },
       sorted.map(c => RC(Editor, { key: c.id, sku, config: c, profile, onSaved }))));
