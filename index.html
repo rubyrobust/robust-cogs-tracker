@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v18 · discontinue</div>
+<div id="verbadge">v19 · carabiner XL</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -3674,6 +3674,9 @@ const CG_FAMILIES = [{
 }, {
   code: 'STAB',
   label: 'Strap Stabiliser'
+}, {
+  code: 'CARB',
+  label: 'Carabiner'
 }];
 const CG_COLOURS = [{
   code: 'BLK',
@@ -3696,6 +3699,9 @@ const CG_COLOURS = [{
 }, {
   code: 'LTB',
   label: 'Light Blue'
+}, {
+  code: '',
+  label: '(no colour)'
 }];
 const CG_SIZES = [{
   code: '',
@@ -3709,6 +3715,9 @@ const CG_SIZES = [{
 }, {
   code: 'L',
   label: 'Large'
+}, {
+  code: 'XL',
+  label: 'XL (carabiner only)'
 }];
 function buildSkuCode(fam, col, size) {
   return ['CG', fam, col, size].filter(Boolean).join('-');
@@ -3750,7 +3759,7 @@ function checkSkuCode(code, existingCodes) {
   const fam = parts[1];
   const knownFam = CG_FAMILIES.some(f => f.code === fam);
   const last = parts[parts.length - 1];
-  if (/^(XL|XXL|REGULAR|MINI|MAX|LARGE|SMALL|MEDIUM)$/.test(last)) return {
+  if (/^(XL|XXL|REGULAR|MINI|MAX|LARGE|SMALL|MEDIUM)$/.test(last) && !(fam === 'CARB' && last === 'XL')) return {
     ok: false,
     level: 'error',
     message: 'Sizes are S, M or L only — no Mini/Regular/Max/XL.'
@@ -3815,7 +3824,9 @@ function NewProductForm({
     if (f && !productTitle) setProductTitle(f.label);
     const cl = CG_COLOURS.find(x => x.code === col);
     const sz = CG_SIZES.find(x => x.code === size);
-    if (cl) setVariantTitle(sz && sz.code ? cl.label + ' / ' + sz.label : cl.label);
+    const colName = cl && cl.code ? cl.label : '';
+    const sizeName = sz && sz.code ? (sz.code === 'XL' ? 'XL' : sz.label) : '';
+    if (colName || sizeName) setVariantTitle([colName, sizeName].filter(Boolean).join(' / '));
   }, [fam, col, size, useManual]);
   const submit = async () => {
     if (!check.ok) {
