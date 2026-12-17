@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v19 · carabiner XL</div>
+<div id="verbadge">v21 · colours + families</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -3663,8 +3663,8 @@ const CG_FAMILIES = [{
   code: 'CUBE',
   label: 'Packing Cubes'
 }, {
-  code: 'EYMK',
-  label: 'Eye Mask'
+  code: 'SLMK',
+  label: 'Sleep Mask'
 }, {
   code: 'NPIL',
   label: 'Neck Pillow'
@@ -3677,6 +3677,9 @@ const CG_FAMILIES = [{
 }, {
   code: 'CARB',
   label: 'Carabiner'
+}, {
+  code: 'BNDL',
+  label: 'Mixed Bundle'
 }];
 const CG_COLOURS = [{
   code: 'BLK',
@@ -3699,6 +3702,18 @@ const CG_COLOURS = [{
 }, {
   code: 'LTB',
   label: 'Light Blue'
+}, {
+  code: 'BWN',
+  label: 'Brown'
+}, {
+  code: 'GRY',
+  label: 'Grey'
+}, {
+  code: 'LGY',
+  label: 'Light Grey'
+}, {
+  code: 'BLE',
+  label: 'Blue'
 }, {
   code: '',
   label: '(no colour)'
