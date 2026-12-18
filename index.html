@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v21 · colours + families</div>
+<div id="verbadge">v22 · discontinued in search</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1059,7 +1059,9 @@ function Tracker({
     return Object.entries(set).sort((a, b) => catRank(a[0]) - catRank(b[0]) || b[1].total - a[1].total);
   }, [skus, skuMeta]);
   const visibleSkus = useMemo(() => {
-    let list = skus.filter(s => (s.status || '') !== 'discontinued' && (showArchived || (s.status || '') !== 'archived'));
+    // v22: while searching, discontinued SKUs also show (greyed, labelled) so their costs can still be viewed
+    const searching = search.trim().length > 0;
+    let list = skus.filter(s => (s.status || '') === 'discontinued' ? (searching && !missingOnly) : (showArchived || (s.status || '') !== 'archived'));
     if (category) list = list.filter(s => (s.category || 'UNCATEGORISED').toUpperCase() === category);
     if (missingOnly) list = list.filter(s => skuMeta[s.id]?.missing);
     if (search.trim()) {
@@ -1067,7 +1069,7 @@ function Tracker({
       list = list.filter(s => (s.product_title || '').toLowerCase().includes(q) || (s.variant_title || '').toLowerCase().includes(q) || (s.sku_code || '').toLowerCase().includes(q));
     }
     // Priority sort: pinned first, then Bags/Accessories/Clothing, then by title
-    return [...list].sort((a, b) => (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0) || catRank((a.category || '').toUpperCase()) - catRank((b.category || '').toUpperCase()) || (a.product_title || '').localeCompare(b.product_title || ''));
+    return [...list].sort((a, b) => ((a.status === 'discontinued') ? 1 : 0) - ((b.status === 'discontinued') ? 1 : 0) || (b.is_pinned ? 1 : 0) - (a.is_pinned ? 1 : 0) || catRank((a.category || '').toUpperCase()) - catRank((b.category || '').toUpperCase()) || (a.product_title || '').localeCompare(b.product_title || ''));
   }, [skus, category, missingOnly, search, skuMeta, showArchived]);
   const totalPending = pending.length;
   return /*#__PURE__*/React.createElement("div", {
@@ -1252,6 +1254,7 @@ function Tracker({
   }, "No products match."), visibleSkus.map(s => {
     const meta = skuMeta[s.id] || {};
     const selected = s.id === selSkuId;
+    const disc = s.status === 'discontinued';
     return /*#__PURE__*/React.createElement("button", {
       key: s.id,
       onClick: () => {
@@ -1259,20 +1262,22 @@ function Tracker({
         const c = configsBySku[s.id] || [];
         setSelConfigId(c[0]?.id || null);
       },
-      className: "w-full text-left px-4 py-3 border-b border-line " + (selected ? "bg-sand/30" : "hover:bg-white")
+      className: "w-full text-left px-4 py-3 border-b border-line " + (selected ? "bg-sand/30" : "hover:bg-white") + (disc ? " opacity-50" : "")
     }, /*#__PURE__*/React.createElement("div", {
       className: "flex justify-between items-start gap-2"
     }, /*#__PURE__*/React.createElement("div", {
       className: "min-w-0"
     }, /*#__PURE__*/React.createElement("div", {
-      className: "font-display disp font-semibold text-sm leading-tight truncate"
+      className: "font-display disp font-semibold text-sm leading-tight truncate" + (disc ? " line-through" : "")
     }, s.product_title), s.variant_title && /*#__PURE__*/React.createElement("div", {
       className: "text-xs text-metal truncate"
     }, s.variant_title), /*#__PURE__*/React.createElement("div", {
       className: "text-[10px] text-metal/70 num truncate"
     }, s.sku_code)), /*#__PURE__*/React.createElement("div", {
       className: "flex flex-col items-end gap-1 shrink-0"
-    }, meta.missing && /*#__PURE__*/React.createElement(Badge, {
+    }, disc && /*#__PURE__*/React.createElement(Badge, {
+      tone: "muted"
+    }, "discontinued"), !disc && meta.missing && /*#__PURE__*/React.createElement(Badge, {
       tone: "warn"
     }, "missing"), meta.pending > 0 && /*#__PURE__*/React.createElement(Badge, {
       tone: "muted"
