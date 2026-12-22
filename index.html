@@ -1171,7 +1171,7 @@ function Tracker({
     cogsByConfig: cogsByConfig,
     storeName: (stores.find(s => s.id === storeId) || {}).name
   }), view === 'pos' && RC(PurchaseOrders, {
-    profile: profile
+    profile: profile, session: session, stores: stores, suppliers: suppliers
   }), view === 'landed' && /*#__PURE__*/React.createElement(LandedMargin, null), view === 'simulator' && /*#__PURE__*/React.createElement(MarginSimulator, null), view === 'discontinued' && RC(DiscontinuedSkus, {
     skus: skus,
     configsBySku: configsBySku,
@@ -4960,9 +4960,9 @@ function AgreedPrices({ rows, loading, err, canApprove, onChanged, filter, setFi
     return [...l].sort((a, b) => (rank[a.check_status] - rank[b.check_status]) || (Math.abs(Number(b.diff_usd) || 0) - Math.abs(Number(a.diff_usd) || 0)) || a.sku_code.localeCompare(b.sku_code));
   }, [rows, filter, search]);
 
-  const toggle = async sku => {
-    if (open === sku) { setOpen(null); return; }
-    setOpen(sku);
+  const toggle = async (sku, key) => {
+    if (open === key) { setOpen(null); return; }
+    setOpen(key);
     if (!history[sku]) {
       try {
         const r = await withRetry(() => sb.from('agreed_prices').select('*').eq('sku_code', sku).order('effective_from', { ascending: false }).order('created_at', { ascending: false }));
@@ -5087,10 +5087,11 @@ function AgreedPrices({ rows, loading, err, canApprove, onChanged, filter, setFi
           const st = AGREED_STATUS[r.check_status] || { label: r.check_status, tone: 'muted' };
           const comparable = r.check_status === 'mismatch' || r.check_status === 'match';
           const d = Number(r.diff_usd) || 0;
-          const isOpen = open === r.sku_code;
+          const rowKey = r.sku_code + '|' + (r.supplier_code || '');
+          const isOpen = open === rowKey;
           const hist = history[r.sku_code];
-          return RC(React.Fragment, { key: r.sku_code },
-            RC('tr', { className: "border-t border-line cursor-pointer hover:bg-imgbg", onClick: () => toggle(r.sku_code) },
+          return RC(React.Fragment, { key: rowKey },
+            RC('tr', { className: "border-t border-line cursor-pointer hover:bg-imgbg", onClick: () => toggle(r.sku_code, rowKey) },
               RC('td', { className: "px-3 py-2" },
                 RC('div', { className: "disp font-semibold" }, r.sku_code),
                 RC('div', { className: "text-xs text-metal" }, r.product_title ? (r.product_title + (r.variant_title ? ' · ' + r.variant_title : '')) : '—', (r.sku_status === 'archived' || r.sku_status === 'discontinued') && RC('span', { className: "ml-2" }, RC(Badge, null, r.sku_status)))),
@@ -5193,23 +5194,28 @@ function DiscontinuedSkus({ skus, configsBySku, cogsByConfig, onOpenRecipe, stor
 }
 
 /* ============================================================
-   PURCHASE ORDERS (ERP v1)
+   PURCHASE ORDERS (ERP v2)
    Raise, approve and track POs. Data: purchase_orders, po_lines,
-   po_summary (view), suppliers, locations, agreed_prices.
-   PO numbers, deposit % and agreed prices are filled in by the
-   database (see erp_v1_purchase_orders.sql).
+   po_summary (view), po_replacements, suppliers, locations,
+   agreed_prices, sku_supplier_configs.
+   PO numbers, deposit amounts, agreed prices and the status rules
+   are enforced by the database (erp_v1 + erp_v2 SQL).
    ============================================================ */
 const PO_STATUS_LABEL = { draft: 'Draft', approved: 'Approved', sent: 'Sent to supplier', in_production: 'In production', shipped: 'Shipped', received: 'Received', closed: 'Closed', cancelled: 'Cancelled' };
+const PO_STEPS = ['draft', 'approved', 'sent', 'in_production', 'shipped', 'received', 'closed'];
 const PO_NEXT = { approved: 'sent', sent: 'in_production', in_production: 'shipped', shipped: 'received', received: 'closed' };
 const PO_TONE = { draft: 'muted', approved: 'success', sent: 'warn', in_production: 'warn', shipped: 'warn', received: 'success', closed: 'muted', cancelled: 'error' };
 const PO_OPEN = ['draft', 'approved', 'sent', 'in_production', 'shipped'];
+const PO_PAY_LABEL = { deposit_due: 'Deposit due', balance_due: 'Balance due', paid: 'Paid in full' };
+const PO_CHARGE_CATS = ['Packaging', 'Tooling / mould', 'Samples', 'Freight', 'Other'];
 const poMoney = n => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+const poMoney2 = n => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const poUnit = n => n == null || n === '' ? '—' : '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 const poDate = d => d ? new Date(String(d).slice(0, 10) + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: '2-digit' }) : '—';
 const poToday = () => new Date().toISOString().slice(0, 10);
-const poDeposit = po => po.deposit_amount != null ? Number(po.deposit_amount) : Math.round((Number(po.total_value) || 0) * (Number(po.deposit_pct) || 0)) / 100;
-const poBalance = po => po.balance_amount != null ? Number(po.balance_amount) : (Number(po.total_value) || 0) - poDeposit(po);
 const poErr = e => (e && (e.message || e.details)) || String(e);
+const poIsPlaceholder = code => /^(SKU-TBC|NON-STOCK)$/i.test((code || '').trim());
+const poPrevStep = s => { const i = PO_STEPS.indexOf(s); return i > 0 ? PO_STEPS[i - 1] : null; };
 
 // Price to suggest for a SKU from a supplier: agreed price first, then the last price on a PO
 function poSuggestPrice(ref, skuCode, supplierCode) {
@@ -5217,20 +5223,42 @@ function poSuggestPrice(ref, skuCode, supplierCode) {
   if (!code) return null;
   const ag = ref.agreed.filter(a => a.sku_code === code && (!a.supplier_code || a.supplier_code === supplierCode))
     .sort((a, b) => (b.supplier_code ? 1 : 0) - (a.supplier_code ? 1 : 0) || String(b.effective_from).localeCompare(String(a.effective_from)))[0];
-  if (ag) return { price: Number(ag.agreed_cost_usd), source: 'agreed price' };
+  if (ag) return { price: Number(ag.agreed_cost_usd), source: 'agreed price', agreed: true };
   const last = ref.lastPrices[code + '|' + supplierCode];
-  if (last != null) return { price: Number(last), source: 'last PO' };
+  if (last != null) return { price: Number(last), source: 'last PO', agreed: false };
   return null;
+}
+const poHasAgreed = (ref, code, supplierCode) => ref.agreed.some(a => a.sku_code === (code || '').trim() && (!a.supplier_code || a.supplier_code === supplierCode));
+
+// Warnings for one SKU line on a PO (points 2, 3, 7 and unknown SKUs)
+function poLineWarnings(ref, { code, brand, supplierCode, supplierName, cost, hasAgreed }) {
+  const c = (code || '').trim();
+  const out = [];
+  if (!c || poIsPlaceholder(c)) return out;
+  if (!ref.skuByCode[c]) out.push({ kind: 'unknown', text: 'Not in the SKU list' });
+  const pre = c.split('-')[0];
+  if ((pre === 'CG' || pre === 'RG') && brand && pre !== brand) out.push({ kind: 'brand', text: pre + ' SKU on an ' + brand + ' PO' });
+  if (supplierCode && ref.skuByCode[c]) {
+    const mine = (ref.supplierSkus[supplierCode] || new Set()).has(c);
+    if (!mine) {
+      const others = Object.keys(ref.supplierSkus).filter(k => k !== supplierCode && ref.supplierSkus[k].has(c));
+      out.push({ kind: 'supplier', text: others.length ? 'Agreed with ' + others.join(', ') + ', not ' + (supplierName || supplierCode) : 'Not set up for ' + (supplierName || supplierCode) });
+    }
+  }
+  if (ref.skuByCode[c] && !hasAgreed) out.push({ kind: 'price', text: 'No agreed price on file. Confirm the unit cost before approval.' });
+  if (cost !== '' && cost != null && Number(cost) === 0) out.push({ kind: 'zero', text: '$0 cost needs a reason' });
+  return out;
 }
 
 async function poLoadRefs() {
-  const [sup, loc, skus, agreed, lines, pos] = await Promise.all([
+  const [sup, loc, skus, agreed, lines, pos, cfgs] = await Promise.all([
     withRetry(() => sb.from('suppliers').select('id,name,short_code,deposit_pct,currency,active').order('name')),
     withRetry(() => sb.from('locations').select('*').order('name')),
     fetchAllRows('skus', 'id,sku_code,product_title,variant_title,status'),
     fetchAllRows('agreed_prices', 'sku_code,supplier_code,agreed_cost_usd,effective_from,effective_to'),
-    fetchAllRows('po_lines', 'sku_code,unit_cost,po_id,created_at'),
-    fetchAllRows('purchase_orders', 'id,supplier_id,order_date')
+    fetchAllRows('po_lines', 'sku_code,unit_cost,po_id,line_type'),
+    fetchAllRows('purchase_orders', 'id,supplier_id,order_date'),
+    fetchAllRows('sku_supplier_configs', 'sku_id,supplier_id,active')
   ]);
   const suppliers = sup.data || [];
   const today = poToday();
@@ -5242,30 +5270,46 @@ async function poLoadRefs() {
   const lastDate = {};
   lines.forEach(l => {
     const p = poById[l.po_id];
-    if (!p) return;
+    if (!p || l.line_type === 'charge' || !l.sku_code) return;
     const k = l.sku_code + '|' + supCode[p.supplier_id];
     if (!lastDate[k] || p.order_date > lastDate[k]) { lastDate[k] = p.order_date; lastPrices[k] = l.unit_cost; }
   });
+  const liveSkus = skus.filter(s => s.sku_code && !['archived', 'discontinued'].includes(s.status || ''));
+  const skuByCode = {};
+  skus.forEach(s => { if (s.sku_code) skuByCode[s.sku_code] = s; });
+  const codeById = {};
+  skus.forEach(s => { codeById[s.id] = s.sku_code; });
+  const current = agreed.filter(a => a.effective_from <= today && (!a.effective_to || a.effective_to >= today));
+  // Which supplier makes which SKU: a unit cost set up for that supplier, or an agreed price with them
+  const supplierSkus = {};
+  cfgs.forEach(c => {
+    if (c.active === false || !codeById[c.sku_id] || !supCode[c.supplier_id]) return;
+    (supplierSkus[supCode[c.supplier_id]] = supplierSkus[supCode[c.supplier_id]] || new Set()).add(codeById[c.sku_id]);
+  });
+  current.forEach(a => { if (a.supplier_code) (supplierSkus[a.supplier_code] = supplierSkus[a.supplier_code] || new Set()).add(a.sku_code); });
   return {
     suppliers,
     locations: (loc.data || []).filter(l => l.active !== false),
-    skus: skus.filter(s => s.sku_code && !['archived', 'discontinued'].includes(s.status || '')),
-    agreed: agreed.filter(a => a.effective_from <= today && (!a.effective_to || a.effective_to >= today)),
-    lastPrices
+    skus: liveSkus,
+    skuByCode,
+    agreed: current,
+    lastPrices,
+    supplierSkus
   };
 }
 
-function PurchaseOrders({ profile }) {
-  const canApprove = !!profile.can_approve;
+function PurchaseOrders({ profile, session, stores, suppliers }) {
   const [rows, setRows] = useState([]);
   const [ref, setRef] = useState(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [mode, setMode] = useState('list'); // list | new | <po id>
+  const [formInit, setFormInit] = useState(null);
   const [statusF, setStatusF] = useState('open');
   const [brandF, setBrandF] = useState('');
   const [supF, setSupF] = useState('');
   const [q, setQ] = useState('');
+  const loadRefs = useCallback(async () => { try { setRef(await poLoadRefs()); } catch (e) { setErr('Could not load suppliers and SKUs: ' + poErr(e)); } }, []);
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -5283,7 +5327,8 @@ function PurchaseOrders({ profile }) {
   const shown = useMemo(() => {
     let list = rows;
     if (statusF === 'open') list = list.filter(r => PO_OPEN.includes(r.status));
-    else if (statusF === 'pay') list = list.filter(r => r.status !== 'cancelled' && r.status !== 'draft' && (!r.deposit_paid_on || (['shipped', 'received'].includes(r.status) && !r.balance_paid_on)));
+    else if (statusF === 'waiting') list = list.filter(r => r.status === 'draft' && r.submitted_at);
+    else if (statusF === 'pay') list = list.filter(r => r.payment_status === 'deposit_due' || r.payment_status === 'balance_due');
     else if (statusF) list = list.filter(r => r.status === statusF);
     if (brandF) list = list.filter(r => r.brand === brandF);
     if (supF) list = list.filter(r => r.supplier_id === supF);
@@ -5294,31 +5339,44 @@ function PurchaseOrders({ profile }) {
     return [...list].sort((a, b) => (b.order_no || 0) - (a.order_no || 0) || (a.po_number || '').localeCompare(b.po_number || ''));
   }, [rows, statusF, brandF, supF, q]);
 
-  if (mode === 'new') return RC(PoForm, { profile, refData: ref, onCancel: () => setMode('list'), onSaved: id => { load(); setMode(id || 'list'); } });
-  if (mode !== 'list') return RC(PoDetail, { id: mode, profile, refData: ref, onBack: () => { setMode('list'); load(); } });
+  const nprops = { session, stores: stores || [], suppliers: suppliers || [] };
+  if (mode === 'new') return RC(PoForm, { profile, refData: ref, initial: formInit, nprops, onRefsChanged: loadRefs, onCancel: () => { setFormInit(null); setMode('list'); }, onSaved: id => { setFormInit(null); load(); setMode(id || 'list'); } });
+  if (mode !== 'list') return RC(PoDetail, {
+    key: mode, id: mode, profile, refData: ref, onBack: () => { setMode('list'); load(); }, onOpen: id => setMode(id),
+    onReplace: init => { setFormInit(init); setMode('new'); }
+  });
 
   const open = rows.filter(r => PO_OPEN.includes(r.status));
-  const awaiting = rows.filter(r => r.status === 'draft');
-  const depDue = rows.filter(r => ['approved', 'sent', 'in_production'].includes(r.status) && !r.deposit_paid_on);
+  const waiting = rows.filter(r => r.status === 'draft' && r.submitted_at);
+  const depDue = rows.filter(r => r.payment_status === 'deposit_due');
+  const balDueShipped = rows.filter(r => r.payment_status === 'balance_due' && ['shipped', 'received'].includes(r.status));
   const pill = (id, label, n) => RC('button', {
     key: id, onClick: () => setStatusF(id),
     className: "disp text-xs px-3 py-1.5 border " + (statusF === id ? 'bg-ink text-bone border-ink' : 'bg-white border-line hover:bg-imgbg')
   }, label, n != null ? ' (' + n + ')' : '');
+  const balOf = r => r.balance_amount != null ? r.balance_amount : r.balance_due_amount;
+  const payCell = r => {
+    if (!r.payment_status) return RC('span', { className: "text-metal" }, '—');
+    if (r.payment_status === 'paid') return RC('span', { className: "text-success" }, 'Paid in full');
+    const urgent = r.payment_status === 'balance_due' && ['shipped', 'received'].includes(r.status);
+    const amt = r.payment_status === 'deposit_due' ? r.deposit_due_amount : balOf(r);
+    return RC('span', { className: urgent ? 'text-error font-semibold' : '' }, PO_PAY_LABEL[r.payment_status] + ' ' + poMoney(amt));
+  };
 
   return RC('div', { className: "flex-1 overflow-auto p-6" },
     RC('div', { className: "flex items-end justify-between mb-4" },
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold" }, "Purchase orders"),
-        RC('div', { className: "text-sm text-metal" }, "Raise, approve and track POs. PO numbers and deposit % fill in automatically.")),
-      RC('button', { onClick: () => setMode('new'), disabled: !ref, className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy disabled:opacity-40" }, "+ Raise PO")),
+        RC('div', { className: "text-sm text-metal" }, "Raise, approve and track POs. PO numbers, deposits and agreed prices fill in automatically.")),
+      RC('button', { onClick: () => { setFormInit(null); setMode('new'); }, disabled: !ref, className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy disabled:opacity-40" }, "+ Raise PO")),
     err && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-4" }, err),
     RC('div', { className: "grid grid-cols-4 gap-3 mb-5" },
-      RC(PoTile, { label: "Open POs", value: open.length }),
-      RC(PoTile, { label: "Open value", value: poMoney(open.reduce((s, r) => s + (Number(r.total_value) || 0), 0)) }),
-      RC(PoTile, { label: "Drafts waiting for approval", value: awaiting.length, tone: awaiting.length ? 'warn' : null }),
-      RC(PoTile, { label: "Deposits not marked paid", value: depDue.length, sub: depDue.length ? poMoney(depDue.reduce((s, r) => s + poDeposit(r), 0)) : null, tone: depDue.length ? 'warn' : null })),
+      RC(PoTile, { label: "Open POs", value: open.length, sub: poMoney(open.reduce((s, r) => s + (Number(r.total_value) || 0), 0)) + ' open value' }),
+      RC(PoTile, { label: "Waiting for approval", value: waiting.length, tone: waiting.length ? 'warn' : null }),
+      RC(PoTile, { label: "Deposits due", value: depDue.length, sub: depDue.length ? poMoney(depDue.reduce((s, r) => s + (Number(r.deposit_due_amount) || 0), 0)) : null, tone: depDue.length ? 'warn' : null }),
+      RC(PoTile, { label: "Shipped, balance not paid", value: balDueShipped.length, sub: balDueShipped.length ? poMoney(balDueShipped.reduce((s, r) => s + (Number(balOf(r)) || 0), 0)) : null, tone: balDueShipped.length ? 'error' : null })),
     RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
-      pill('open', 'Open', open.length), pill('draft', 'Drafts', awaiting.length), pill('pay', 'Payments due'),
+      pill('open', 'Open', open.length), pill('waiting', 'Waiting for approval', waiting.length), pill('draft', 'Drafts'), pill('pay', 'Payments due'),
       pill('received', 'Received'), pill('closed', 'Closed'), pill('cancelled', 'Cancelled'), pill('', 'All', rows.length),
       RC('select', { value: brandF, onChange: e => setBrandF(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm ml-2" },
         RC('option', { value: '' }, "Both brands"), RC('option', { value: 'CG' }, "Concept Global"), RC('option', { value: 'RG' }, "Robust Goods")),
@@ -5330,25 +5388,28 @@ function PurchaseOrders({ profile }) {
     !loading && shown.length > 0 && RC('table', { className: "w-full text-sm border border-line bg-white" },
       RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" },
         RC('tr', null,
-          ['PO number', 'Supplier', 'Destination', 'Status', 'Order date', 'Units', 'Value', 'Deposit', 'Balance', ''].map((h, i) =>
-            RC('th', { key: i, className: "px-3 py-2 " + (i >= 5 && i <= 8 ? 'text-right' : 'text-left') }, h)))),
-      RC('tbody', null, shown.map(r => RC('tr', { key: r.id, onClick: () => setMode(r.id), className: "border-t border-line cursor-pointer hover:bg-imgbg" },
+          ['PO number', 'Supplier', 'Destination', 'Status', 'Order date', 'Units', 'Value', 'Payment', ''].map((h, i) =>
+            RC('th', { key: i, className: "px-3 py-2 " + (i >= 5 && i <= 7 ? 'text-right' : 'text-left') }, h)))),
+      RC('tbody', null, shown.map(r => RC('tr', { key: r.id, onClick: () => setMode(r.id), className: "border-t border-line cursor-pointer hover:bg-imgbg" + (r.status === 'cancelled' ? ' text-metal' : '') },
         RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, r.po_number),
         RC('td', { className: "px-3 py-2" }, r.supplier_name),
         RC('td', { className: "px-3 py-2" }, r.destination_name),
-        RC('td', { className: "px-3 py-2" }, RC(Badge, { tone: PO_TONE[r.status] }, PO_STATUS_LABEL[r.status] || r.status)),
+        RC('td', { className: "px-3 py-2 whitespace-nowrap" }, RC(Badge, { tone: PO_TONE[r.status] }, PO_STATUS_LABEL[r.status] || r.status),
+          r.status === 'draft' && r.submitted_at && RC(Badge, { tone: 'warn', className: "ml-1" }, 'waiting for approval'),
+          r.cancel_requested_at && r.status !== 'cancelled' && RC(Badge, { tone: 'error', className: "ml-1" }, 'cancel requested')),
         RC('td', { className: "px-3 py-2 whitespace-nowrap" }, poDate(r.order_date)),
         RC('td', { className: "px-3 py-2 num text-right" }, Number(r.total_units || 0).toLocaleString('en-US')),
         RC('td', { className: "px-3 py-2 num text-right" }, poMoney(r.total_value)),
-        RC('td', { className: "px-3 py-2 num text-right whitespace-nowrap" }, r.status === 'draft' || r.status === 'cancelled' ? RC('span', { className: "text-metal" }, '—') : r.deposit_paid_on ? RC('span', { className: "text-success" }, 'Paid') : RC('span', null, poMoney(poDeposit(r)), RC('span', { className: "text-warn" }, ' due'))),
-        RC('td', { className: "px-3 py-2 num text-right whitespace-nowrap" }, r.status === 'draft' || r.status === 'cancelled' ? RC('span', { className: "text-metal" }, '—') : r.balance_paid_on ? RC('span', { className: "text-success" }, 'Paid') : poMoney(poBalance(r))),
+        RC('td', { className: "px-3 py-2 num text-right whitespace-nowrap" }, payCell(r)),
         RC('td', { className: "px-3 py-2 text-right whitespace-nowrap" },
           Number(r.price_flags) > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, r.price_flags + ' price'),
-          Number(r.total_units) === 0 && RC(Badge, { tone: 'warn' }, 'no lines')))))));
+          Number(r.no_agreed_price) > 0 && r.status !== 'cancelled' && RC(Badge, { tone: 'warn', className: "mr-1" }, r.no_agreed_price + ' no agreed'),
+          Number(r.line_count) === 0 && RC(Badge, { tone: 'warn' }, 'no lines'),
+          r.replaced_by && RC(Badge, { className: "ml-1" }, '→ ' + r.replaced_by)))))));
 }
 
 function PoTile({ label, value, sub, tone }) {
-  return RC('div', { className: "bg-white border border-line px-4 py-3" + (tone === 'warn' ? ' border-l-4 border-l-warn' : '') },
+  return RC('div', { className: "bg-white border border-line px-4 py-3" + (tone === 'warn' ? ' border-l-4 border-l-warn' : tone === 'error' ? ' border-l-4 border-l-error' : '') },
     RC('div', { className: "disp text-[11px] text-metal uppercase tracking-wide" }, label),
     RC('div', { className: "disp text-2xl font-bold" }, value),
     sub && RC('div', { className: "text-xs text-metal" }, sub));
@@ -5362,28 +5423,82 @@ function PoField({ label, children, hint }) {
 }
 const poInput = "border border-line bg-white px-2 py-1.5 text-sm w-full";
 
+function PoWarnings({ list, onRequestSku }) {
+  if (!list.length) return null;
+  return RC('div', { className: "mt-1 space-y-0.5" }, list.map((w, i) => RC('div', { key: i, className: "text-[11px] font-normal " + (w.kind === 'brand' || w.kind === 'supplier' ? 'text-error' : 'text-ink') },
+    '⚠ ' + w.text, w.kind === 'unknown' && onRequestSku && RC('button', { type: 'button', onClick: onRequestSku, className: "ml-2 underline" }, 'Request new SKU'))));
+}
+
+/* Payment terms picker (point 1). value: {mode: 'default'|'pct'|'amount', pct, amount} */
+function PoTermsPicker({ supplier, value, onChange, allowAmount, disabled }) {
+  const supPct = supplier && supplier.deposit_pct != null ? Number(supplier.deposit_pct) : null;
+  const sel = value.mode === 'default' ? 'default' : value.mode === 'amount' ? 'amount' : (['30', '50', '100'].includes(String(value.pct)) ? String(value.pct) : 'custom');
+  const set = v => {
+    if (v === 'default') onChange({ mode: 'default', pct: '', amount: '' });
+    else if (v === 'amount') onChange({ mode: 'amount', pct: '', amount: value.amount || '' });
+    else if (v === 'custom') onChange({ mode: 'pct', pct: '', amount: '' });
+    else onChange({ mode: 'pct', pct: v, amount: '' });
+  };
+  return RC('div', null,
+    RC('select', { value: sel, disabled, onChange: e => set(e.target.value), className: poInput },
+      RC('option', { value: 'default' }, supplier ? (supPct != null ? 'Supplier default (' + supPct + '% deposit)' : 'Supplier default (none set)') : 'Supplier default'),
+      RC('option', { value: '30' }, '30% deposit'),
+      RC('option', { value: '50' }, '50% deposit'),
+      RC('option', { value: '100' }, '100% upfront'),
+      RC('option', { value: 'custom' }, 'Custom %'),
+      allowAmount && RC('option', { value: 'amount' }, 'Custom amount (USD)')),
+    sel === 'custom' && RC('input', { type: 'number', min: 0, max: 100, step: 'any', disabled, value: value.pct, onChange: e => onChange({ ...value, pct: e.target.value }), placeholder: 'Deposit %', className: poInput + " mt-1" }),
+    sel === 'amount' && RC('input', { type: 'number', min: 0, step: 'any', disabled, value: value.amount, onChange: e => onChange({ ...value, amount: e.target.value }), placeholder: 'Deposit in USD', className: poInput + " mt-1" }),
+    supplier && sel === 'default' && supPct == null && RC('div', { className: "text-xs text-error mt-1" }, '⚠ ' + supplier.name + ' has no payment terms. Choose the deposit.'));
+}
+const poTermsProblem = (supplier, t) => {
+  if (t.mode === 'default') return supplier && supplier.deposit_pct == null ? 'Choose the payment terms (' + supplier.name + ' has none set).' : null;
+  if (t.mode === 'pct') { const p = parseFloat(t.pct); return isNaN(p) || p < 0 || p > 100 ? 'Enter a deposit % between 0 and 100.' : null; }
+  const a = parseFloat(t.amount); return isNaN(a) || a < 0 ? 'Enter the deposit amount.' : null;
+};
+const poTermsFields = (supplier, t) => t.mode === 'default' ? { deposit_mode: 'pct', deposit_pct: supplier ? supplier.deposit_pct : null }
+  : t.mode === 'pct' ? { deposit_mode: 'pct', deposit_pct: parseFloat(t.pct) } : { deposit_mode: 'amount', deposit_amount: parseFloat(t.amount), deposit_pct: null };
+
+function PoNewSkuModal({ profile, nprops, refData, onClose }) {
+  return RC('div', { className: "fixed inset-0 bg-ink/40 z-50 flex items-start justify-center overflow-auto py-10", onClick: e => { if (e.target === e.currentTarget) onClose(false); } },
+    RC('div', { className: "max-w-3xl w-full" },
+      RC('div', { className: "bg-warn/20 text-sm px-4 py-2" }, "This sends a new SKU request to Ernest. Until it is approved, keep the line as it is or use SKU-TBC."),
+      RC(NewProductForm, {
+        profile, session: nprops.session, stores: nprops.stores, suppliers: nprops.suppliers,
+        existingCodes: new Set(Object.keys(refData.skuByCode)),
+        onDone: () => onClose(true), onCancel: () => onClose(false)
+      })));
+}
+
 /* ---------- Raise a new PO (one order, split across one or more destinations) ---------- */
-function PoForm({ profile, refData, onCancel, onSaved }) {
-  const ref = refData || { suppliers: [], locations: [], skus: [], agreed: [], lastPrices: {} };
-  const [brand, setBrand] = useState('CG');
-  const [supplierId, setSupplierId] = useState('');
+function PoForm({ profile, refData, initial, nprops, onRefsChanged, onCancel, onSaved }) {
+  const canApprove = !!profile.can_approve;
+  const ref = refData || { suppliers: [], locations: [], skus: [], skuByCode: {}, agreed: [], lastPrices: {}, supplierSkus: {} };
+  const init = initial || {};
+  const [brand, setBrand] = useState(init.brand || 'CG');
+  const [supplierId, setSupplierId] = useState(init.supplierId || '');
   const [orderDate, setOrderDate] = useState(poToday());
-  const [orderNo, setOrderNo] = useState('');
-  const [supplierRef, setSupplierRef] = useState('');
-  const [readyDate, setReadyDate] = useState('');
-  const [notes, setNotes] = useState('');
-  const [dests, setDests] = useState([]);
-  const [lines, setLines] = useState([{ key: 1, sku: '', desc: '', cost: '', src: '', qty: {} }]);
+  const [orderNo, setOrderNo] = useState(init.orderNo ? String(init.orderNo) : '');
+  const [supplierRef, setSupplierRef] = useState(init.supplierRef || '');
+  const [readyDate, setReadyDate] = useState(init.readyDate || '');
+  const [notes, setNotes] = useState(init.notes || '');
+  const [terms, setTerms] = useState(init.terms || { mode: 'default', pct: '', amount: '' });
+  const [dests, setDests] = useState(init.dests || []);
+  const [lines, setLines] = useState(init.lines && init.lines.length ? init.lines : [{ key: 1, sku: '', desc: '', cost: '', src: '', note: '', qty: {} }]);
+  const [charges, setCharges] = useState(init.charges || []);
+  const [onlySupplier, setOnlySupplier] = useState(true);
+  const [skuModal, setSkuModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState('');
   const supplier = ref.suppliers.find(s => s.id === supplierId);
   const supCode = supplier ? supplier.short_code : '';
-  const skuByCode = useMemo(() => { const m = {}; ref.skus.forEach(s => { m[s.sku_code] = s; }); return m; }, [ref.skus]);
+  const supItems = ref.supplierSkus[supCode];
   const brandSkus = ref.skus.filter(s => s.sku_code.startsWith(brand + '-'));
+  const listSkus = onlySupplier && supItems && supItems.size ? brandSkus.filter(s => supItems.has(s.sku_code)) : brandSkus;
 
   const setLine = (key, patch) => setLines(ls => ls.map(l => l.key === key ? { ...l, ...patch } : l));
   const onSku = (l, code) => {
-    const s = skuByCode[code.trim()];
+    const s = ref.skuByCode[code.trim()];
     const patch = { sku: code };
     if (s) patch.desc = [s.product_title, s.variant_title].filter(Boolean).join(' · ');
     const sug = poSuggestPrice(ref, code, supCode);
@@ -5391,38 +5506,55 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
     setLine(l.key, patch);
   };
   // re-suggest prices when the supplier changes (only where the price was suggested, not typed)
+  const firstSup = useRef(true);
   useEffect(() => {
+    if (firstSup.current) { firstSup.current = false; return; }
     setLines(ls => ls.map(l => {
       if (!l.sku || (l.cost !== '' && !l.src)) return l;
       const sug = poSuggestPrice(ref, l.sku, supCode);
       return sug ? { ...l, cost: String(sug.price), src: sug.source } : { ...l, cost: '', src: '' };
     }));
   }, [supCode]);
+  useEffect(() => { if (dests.length > 1 && terms.mode === 'amount') setTerms({ mode: 'default', pct: '', amount: '' }); }, [dests.length]);
   const toggleDest = code => setDests(d => d.includes(code) ? d.filter(x => x !== code) : [...d, code]);
-  const addLine = () => setLines(ls => [...ls, { key: Math.max(0, ...ls.map(l => l.key)) + 1, sku: '', desc: '', cost: '', src: '', qty: {} }]);
+  const addLine = () => setLines(ls => [...ls, { key: Math.max(0, ...ls.map(l => l.key)) + 1, sku: '', desc: '', cost: '', src: '', note: '', qty: {} }]);
+  const addCharge = () => setCharges(cs => [...cs, { key: Math.max(0, ...cs.map(c => c.key)) + 1, desc: '', cat: 'Packaging', amount: '', dest: dests[0] || '' }]);
+  const setCharge = (key, patch) => setCharges(cs => cs.map(c => c.key === key ? { ...c, ...patch } : c));
   const qtyOf = (l, d) => parseInt(l.qty[d], 10) || 0;
-  const destTotal = d => lines.reduce((s, l) => s + qtyOf(l, d) * num(l.cost), 0);
+  const chargeDest = c => dests.includes(c.dest) ? c.dest : dests[0];
+  const destTotal = d => lines.reduce((s, l) => s + qtyOf(l, d) * num(l.cost), 0) + charges.filter(c => chargeDest(c) === d).reduce((s, c) => s + num(c.amount), 0);
   const destUnits = d => lines.reduce((s, l) => s + qtyOf(l, d), 0);
   const grand = dests.reduce((s, d) => s + destTotal(d), 0);
   const locByCode = {};
   ref.locations.forEach(l => { locByCode[l.code] = l; });
   const preview = d => brand + '-' + ((locByCode[d] || {}).po_code || '??') + '-' + (orderNo || 'next') + '-' + (orderDate ? orderDate.slice(5, 7) + orderDate.slice(8, 10) + orderDate.slice(2, 4) : '');
+  const warnFor = l => poLineWarnings(ref, { code: l.sku, brand, supplierCode: supCode, supplierName: supplier && supplier.name, cost: l.cost, hasAgreed: poHasAgreed(ref, l.sku, supCode) });
 
   const problems = [];
   if (!supplierId) problems.push('Pick a supplier.');
+  const tp = supplierId ? poTermsProblem(supplier, terms) : null;
+  if (tp) problems.push(tp);
   if (!dests.length) problems.push('Pick at least one destination.');
   const used = lines.filter(l => l.sku.trim() || dests.some(d => qtyOf(l, d) > 0));
-  if (!used.length) problems.push('Add at least one SKU line.');
+  const usedCharges = charges.filter(c => c.desc.trim() || c.amount !== '');
+  if (!used.length && !usedCharges.length) problems.push('Add at least one SKU line.');
   used.forEach((l, i) => {
     if (!l.sku.trim()) problems.push('Line ' + (i + 1) + ' has no SKU.');
     if (l.cost === '' || num(l.cost) < 0) problems.push((l.sku || 'Line ' + (i + 1)) + ' has no unit cost.');
+    if (l.cost !== '' && num(l.cost) === 0 && !l.note.trim()) problems.push((l.sku || 'Line ' + (i + 1)) + ' is $0: add a reason.');
     if (!dests.some(d => qtyOf(l, d) > 0)) problems.push((l.sku || 'Line ' + (i + 1)) + ' has no quantity.');
   });
-  dests.forEach(d => { if (destUnits(d) === 0) problems.push((locByCode[d] || {}).name + ' has no quantities. Untick it or add quantities.'); });
-  const unknown = used.filter(l => l.sku.trim() && !skuByCode[l.sku.trim()] && !/^(SKU-TBC|NON-STOCK)$/i.test(l.sku.trim())).map(l => l.sku.trim());
+  usedCharges.forEach((c, i) => {
+    if (!c.desc.trim()) problems.push('Other charge ' + (i + 1) + ' needs a description.');
+    if (!(num(c.amount) > 0)) problems.push((c.desc || 'Other charge ' + (i + 1)) + ' needs an amount.');
+  });
+  dests.forEach(d => { if (destUnits(d) === 0 && !usedCharges.some(c => chargeDest(c) === d)) problems.push((locByCode[d] || {}).name + ' has no quantities. Untick it or add quantities.'); });
+  const allWarn = used.flatMap(l => warnFor(l).map(w => ({ ...w, sku: l.sku.trim() })));
+  const hardWarn = allWarn.filter(w => w.kind === 'brand' || w.kind === 'supplier');
 
-  const save = async () => {
+  const save = async submit => {
     if (problems.length) { setMsg(problems[0]); return; }
+    if (hardWarn.length && !window.confirm('Please check:\n' + hardWarn.map(w => w.sku + ': ' + w.text).join('\n') + '\n\nSave anyway?')) return;
     setSaving(true);
     setMsg('');
     let no = orderNo ? parseInt(orderNo, 10) : null;
@@ -5432,7 +5564,7 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
         const head = {
           brand, supplier_id: supplierId, destination_code: d, order_date: orderDate, status: 'draft',
           supplier_ref: supplierRef || null, expected_ready_date: readyDate || null, notes: notes || null,
-          created_by_name: profile.full_name || null
+          created_by_name: profile.full_name || null, ...poTermsFields(supplier, terms)
         };
         if (no) head.order_no = no;
         const { data: po, error } = await sb.from('purchase_orders').insert(head).select('id,order_no,po_number').single();
@@ -5440,10 +5572,31 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
         no = po.order_no;
         created.push(po);
         const rows = used.filter(l => qtyOf(l, d) > 0).map((l, i) => ({
-          po_id: po.id, sku_code: l.sku.trim(), description: l.desc || null, qty: qtyOf(l, d), unit_cost: num(l.cost), sort_order: i + 1
-        }));
-        const { error: le } = await sb.from('po_lines').insert(rows);
-        if (le) throw le;
+          po_id: po.id, line_type: 'sku', sku_code: l.sku.trim(), description: l.desc || null, qty: qtyOf(l, d), unit_cost: num(l.cost),
+          cost_note: l.note.trim() || null, sort_order: i + 1
+        })).concat(usedCharges.filter(c => chargeDest(c) === d).map((c, i) => ({
+          po_id: po.id, line_type: 'charge', sku_code: null, description: c.desc.trim(), charge_category: c.cat, qty: 1, unit_cost: num(c.amount),
+          cost_note: null, sort_order: 900 + i
+        })));
+        if (rows.length) { const { error: le } = await sb.from('po_lines').insert(rows); if (le) throw le; }
+        if (submit) { const { error: se } = await sb.from('purchase_orders').update({ submitted_at: new Date().toISOString(), submitted_by: profile.id || null }).eq('id', po.id); if (se) throw se; }
+      }
+      // Replace PO: link old -> new, then cancel the old ones (or ask an approver to)
+      const olds = init.replaces || [];
+      if (olds.length) {
+        const links = [];
+        olds.forEach(o => created.forEach(n => links.push({ old_po_id: o.id, new_po_id: n.id })));
+        const { error: re } = await sb.from('po_replacements').insert(links);
+        if (re) throw re;
+        const why = 'Replaced by ' + created.map(c => c.po_number).join(', ');
+        for (const o of olds) {
+          if (o.status === 'cancelled') continue;
+          const patch = (o.status === 'draft' || canApprove)
+            ? { status: 'cancelled', cancel_reason: why }
+            : { cancel_requested_at: new Date().toISOString(), cancel_requested_by_name: profile.full_name || null, cancel_request_reason: why };
+          const { error: ce } = await sb.from('purchase_orders').update(patch).eq('id', o.id);
+          if (ce) throw ce;
+        }
       }
       onSaved(created.length === 1 ? created[0].id : null);
     } catch (e) {
@@ -5453,23 +5606,27 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
   };
 
   return RC('div', { className: "flex-1 overflow-auto p-6" },
+    skuModal && RC(PoNewSkuModal, { profile, nprops, refData: ref, onClose: changed => { setSkuModal(false); if (changed) onRefsChanged(); } }),
     RC('div', { className: "flex items-center justify-between mb-4" },
       RC('div', null,
         RC('button', { onClick: onCancel, className: "disp text-xs text-metal hover:text-ink mb-1" }, "← Purchase orders"),
-        RC('h1', { className: "disp text-2xl font-bold" }, "Raise PO")),
-      RC('div', { className: "text-sm text-metal text-right" }, "Saved as a draft. An approver then approves it.", RC('br'), "Tick more than one destination to split the order.")),
+        RC('h1', { className: "disp text-2xl font-bold" }, init.replaces && init.replaces.length ? 'Replace ' + init.replaces.map(o => o.po_number).join(', ') : "Raise PO")),
+      RC('div', { className: "text-sm text-metal text-right" }, "Submit it so the approver gets a Slack alert, or save a draft to finish later.", RC('br'), "Tick more than one destination to split the order.")),
+    init.replaces && init.replaces.length > 0 && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-4" },
+      'The new PO will be linked to ' + init.replaces.map(o => o.po_number).join(', ') + ', and the old one will be ' + (canApprove ? 'cancelled' : 'sent to an approver to cancel') + '. Change the brand, supplier or destination here if needed.'),
     RC('div', { className: "bg-white border border-line p-4 grid grid-cols-4 gap-4 mb-4" },
       RC(PoField, { label: "Brand" }, RC('select', { value: brand, onChange: e => setBrand(e.target.value), className: poInput },
         RC('option', { value: 'CG' }, "CG · Concept Global"), RC('option', { value: 'RG' }, "RG · Robust Goods"))),
-      RC(PoField, { label: "Supplier", hint: supplier ? 'Deposit ' + (supplier.deposit_pct != null ? supplier.deposit_pct + '%' : 'not set') + ' · ' + (supplier.currency || 'USD') : null },
+      RC(PoField, { label: "Supplier" },
         RC('select', { value: supplierId, onChange: e => setSupplierId(e.target.value), className: poInput },
           RC('option', { value: '' }, "Choose…"), ref.suppliers.filter(s => s.active !== false).map(s => RC('option', { key: s.id, value: s.id }, s.name)))),
+      RC(PoField, { label: "Payment terms" }, RC(PoTermsPicker, { supplier, value: terms, onChange: setTerms, allowAmount: dests.length <= 1 })),
       RC(PoField, { label: "Order date" }, RC('input', { type: 'date', value: orderDate, onChange: e => setOrderDate(e.target.value), className: poInput })),
+      RC(PoField, { label: "Supplier ref (PI / contract)" }, RC('input', { value: supplierRef, onChange: e => setSupplierRef(e.target.value), className: poInput })),
+      RC(PoField, { label: "Expected ready date", hint: "Optional now. Needed before In production." }, RC('input', { type: 'date', value: readyDate, onChange: e => setReadyDate(e.target.value), className: poInput })),
       RC(PoField, { label: "Order number", hint: "Leave empty for the next number. Fill in only to add a destination to an existing order." },
         RC('input', { type: 'number', value: orderNo, onChange: e => setOrderNo(e.target.value), placeholder: 'next', className: poInput })),
-      RC(PoField, { label: "Supplier ref (PI / contract)" }, RC('input', { value: supplierRef, onChange: e => setSupplierRef(e.target.value), className: poInput })),
-      RC(PoField, { label: "Expected ready date" }, RC('input', { type: 'date', value: readyDate, onChange: e => setReadyDate(e.target.value), className: poInput })),
-      RC('div', { className: "col-span-2" }, RC(PoField, { label: "Notes" }, RC('input', { value: notes, onChange: e => setNotes(e.target.value), className: poInput })))),
+      RC(PoField, { label: "Notes" }, RC('input', { value: notes, onChange: e => setNotes(e.target.value), className: poInput }))),
     RC('div', { className: "bg-white border border-line p-4 mb-4" },
       RC('div', { className: "disp text-[11px] text-metal uppercase tracking-wide mb-2" }, "Destinations"),
       RC('div', { className: "flex flex-wrap gap-2" }, ref.locations.map(l => RC('button', {
@@ -5477,12 +5634,17 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
         className: "disp text-xs px-3 py-1.5 border " + (dests.includes(l.code) ? 'bg-ink text-bone border-ink' : 'bg-white border-line hover:bg-imgbg')
       }, (dests.includes(l.code) ? '✓ ' : '') + l.name + ' (' + l.po_code + ')'))),
       dests.length > 0 && RC('div', { className: "text-xs text-metal mt-2" }, "PO numbers: ", dests.map(d => preview(d)).join(', '))),
-    RC('datalist', { id: 'po-sku-list' }, brandSkus.map(s => RC('option', { key: s.id, value: s.sku_code }, [s.product_title, s.variant_title].filter(Boolean).join(' · ')))),
+    RC('datalist', { id: 'po-sku-list' }, listSkus.map(s => RC('option', { key: s.id, value: s.sku_code }, [s.product_title, s.variant_title].filter(Boolean).join(' · ')))),
+    RC('div', { className: "flex items-center justify-between mb-2" },
+      RC('div', { className: "disp text-sm font-semibold" }, "SKU lines"),
+      supplier && RC('label', { className: "text-xs text-metal flex items-center gap-2" },
+        RC('input', { type: 'checkbox', checked: onlySupplier, onChange: e => setOnlySupplier(e.target.checked) }),
+        'Only suggest ' + supplier.name + "'s items" + (supItems && supItems.size ? ' (' + brandSkus.filter(s => supItems.has(s.sku_code)).length + ')' : ' (none set up yet)'))),
     RC('div', { className: "bg-white border border-line mb-4 overflow-x-auto" },
       RC('table', { className: "w-full text-sm" },
         RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" },
           RC('tr', null,
-            RC('th', { className: "text-left px-3 py-2 w-48" }, "SKU"),
+            RC('th', { className: "text-left px-3 py-2 w-64" }, "SKU"),
             RC('th', { className: "text-left px-3 py-2" }, "Description"),
             RC('th', { className: "text-right px-3 py-2 w-32" }, "Unit cost (USD)"),
             dests.map(d => RC('th', { key: d, className: "text-right px-3 py-2 w-24" }, 'Qty ' + ((locByCode[d] || {}).po_code || d))),
@@ -5490,14 +5652,16 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
             RC('th', { className: "w-8" }))),
         RC('tbody', null, lines.map(l => {
           const qtyAll = dests.reduce((s, d) => s + qtyOf(l, d), 0);
-          const isUnknown = l.sku.trim() && !skuByCode[l.sku.trim()] && !/^(SKU-TBC|NON-STOCK)$/i.test(l.sku.trim());
+          const ws = warnFor(l);
+          const zero = l.cost !== '' && num(l.cost) === 0;
           return RC('tr', { key: l.key, className: "border-t border-line align-top" },
             RC('td', { className: "px-3 py-2" },
-              RC('input', { list: 'po-sku-list', value: l.sku, onChange: e => onSku(l, e.target.value), placeholder: brand + '-…', className: poInput + (isUnknown ? ' border-warn' : '') }),
-              isUnknown && RC('div', { className: "text-[11px] text-warn mt-1" }, "Not in the SKU list")),
-            RC('td', { className: "px-3 py-2" }, RC('input', { value: l.desc, onChange: e => setLine(l.key, { desc: e.target.value }), className: poInput })),
+              RC('input', { list: 'po-sku-list', value: l.sku, onChange: e => onSku(l, e.target.value), placeholder: brand + '-…', className: poInput + (ws.some(w => w.kind === 'brand' || w.kind === 'supplier') ? ' border-error' : ws.some(w => w.kind !== 'zero') ? ' border-warn' : '') }),
+              RC(PoWarnings, { list: ws.filter(w => w.kind !== 'zero'), onRequestSku: () => setSkuModal(true) })),
+            RC('td', { className: "px-3 py-2" }, RC('input', { value: l.desc, onChange: e => setLine(l.key, { desc: e.target.value }), className: poInput }),
+              zero && RC('input', { value: l.note, onChange: e => setLine(l.key, { note: e.target.value }), placeholder: 'Why is it $0? (e.g. free sample)', className: poInput + " mt-1" + (l.note.trim() ? '' : ' border-error') })),
             RC('td', { className: "px-3 py-2" },
-              RC('input', { type: 'number', step: 'any', min: 0, value: l.cost, onChange: e => setLine(l.key, { cost: e.target.value, src: '' }), className: poInput + " text-right" }),
+              RC('input', { type: 'number', step: 'any', min: 0, value: l.cost, onChange: e => setLine(l.key, { cost: e.target.value, src: '' }), className: poInput + " text-right" + (zero ? ' border-error' : '') }),
               l.src && RC('div', { className: "text-[11px] text-metal mt-1 text-right" }, 'from ' + l.src)),
             dests.map(d => RC('td', { key: d, className: "px-3 py-2" },
               RC('input', { type: 'number', min: 0, step: 1, value: l.qty[d] || '', onChange: e => setLine(l.key, { qty: { ...l.qty, [d]: e.target.value } }), className: poInput + " text-right" }))),
@@ -5506,44 +5670,91 @@ function PoForm({ profile, refData, onCancel, onSaved }) {
         }),
           RC('tr', { className: "border-t border-line bg-imgbg" },
             RC('td', { className: "px-3 py-2" }, RC('button', { onClick: addLine, className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-bone" }, "+ Add line")),
-            RC('td', { className: "px-3 py-2 disp text-xs text-metal text-right", colSpan: 2 }, "Total"),
-            dests.map(d => RC('td', { key: d, className: "px-3 py-2 num text-right disp font-semibold" }, destUnits(d).toLocaleString('en-US'), RC('div', { className: "text-[11px] text-metal font-normal" }, poMoney(destTotal(d))))),
-            RC('td', { className: "px-3 py-2 num text-right disp font-bold" }, poMoney(grand)),
-            RC('td', null))))),
-    unknown.length > 0 && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-3" }, 'Not in the SKU list: ', unknown.join(', '), '. Ask Ernest for the SKU code, or use SKU-TBC for now.'),
+            RC('td', { className: "px-3 py-2 disp text-xs text-metal text-right", colSpan: 2 }, "Units"),
+            dests.map(d => RC('td', { key: d, className: "px-3 py-2 num text-right disp font-semibold" }, destUnits(d).toLocaleString('en-US'))),
+            RC('td', { colSpan: 2 }))))),
+    RC('div', { className: "flex items-center justify-between mb-2" },
+      RC('div', { className: "disp text-sm font-semibold" }, "Other charges"),
+      RC('div', { className: "text-xs text-metal" }, "Packaging, moulds, samples and other costs without a SKU")),
+    RC('div', { className: "bg-white border border-line mb-4" },
+      RC('table', { className: "w-full text-sm" },
+        charges.length > 0 && RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" },
+          RC('tr', null,
+            RC('th', { className: "text-left px-3 py-2" }, "Description"),
+            RC('th', { className: "text-left px-3 py-2 w-44" }, "Category"),
+            dests.length > 1 && RC('th', { className: "text-left px-3 py-2 w-48" }, "On PO"),
+            RC('th', { className: "text-right px-3 py-2 w-36" }, "Amount (USD)"),
+            RC('th', { className: "w-8" }))),
+        RC('tbody', null,
+          charges.map(c => RC('tr', { key: c.key, className: "border-t border-line" },
+            RC('td', { className: "px-3 py-2" }, RC('input', { value: c.desc, onChange: e => setCharge(c.key, { desc: e.target.value }), placeholder: 'e.g. Special gift box packaging', className: poInput })),
+            RC('td', { className: "px-3 py-2" }, RC('select', { value: c.cat, onChange: e => setCharge(c.key, { cat: e.target.value }), className: poInput }, PO_CHARGE_CATS.map(x => RC('option', { key: x, value: x }, x)))),
+            dests.length > 1 && RC('td', { className: "px-3 py-2" }, RC('select', { value: chargeDest(c), onChange: e => setCharge(c.key, { dest: e.target.value }), className: poInput }, dests.map(d => RC('option', { key: d, value: d }, preview(d))))),
+            RC('td', { className: "px-3 py-2" }, RC('input', { type: 'number', min: 0, step: 'any', value: c.amount, onChange: e => setCharge(c.key, { amount: e.target.value }), className: poInput + " text-right" })),
+            RC('td', { className: "px-2 py-2" }, RC('button', { onClick: () => setCharges(cs => cs.filter(x => x.key !== c.key)), className: "text-metal hover:text-error", title: 'Remove charge' }, '✕')))),
+          RC('tr', { className: "border-t border-line first:border-t-0" }, RC('td', { className: "px-3 py-2", colSpan: 5 },
+            RC('button', { onClick: addCharge, className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-bone" }, "+ Add other charge")))))),
+    RC('div', { className: "bg-white border border-line px-4 py-3 mb-4 flex flex-wrap gap-6 items-baseline" },
+      dests.map(d => RC('div', { key: d, className: "text-sm" }, RC('span', { className: "text-metal" }, preview(d) + ': '), RC('span', { className: "num font-semibold" }, poMoney2(destTotal(d))))),
+      RC('div', { className: "text-sm ml-auto" }, RC('span', { className: "text-metal disp" }, "Order total "), RC('span', { className: "num font-bold text-lg" }, poMoney2(grand)))),
+    hardWarn.length > 0 && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-3" }, 'Check: ', hardWarn.map(w => w.sku + ' (' + w.text + ')').join('; ')),
     msg && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-3" }, msg),
     RC('div', { className: "flex items-center gap-3" },
-      RC('button', { onClick: save, disabled: saving, className: "disp text-sm font-semibold bg-ink text-bone px-5 py-2 hover:bg-navy disabled:opacity-40" }, saving ? 'Saving…' : 'Save as draft' + (dests.length > 1 ? ' (' + dests.length + ' POs)' : '')),
+      RC('button', { onClick: () => save(true), disabled: saving, className: "disp text-sm font-semibold bg-ink text-bone px-5 py-2 hover:bg-navy disabled:opacity-40" }, saving ? 'Saving…' : 'Submit for approval' + (dests.length > 1 ? ' (' + dests.length + ' POs)' : '')),
+      RC('button', { onClick: () => save(false), disabled: saving, className: "disp text-sm border border-ink bg-white px-4 py-2 hover:bg-imgbg disabled:opacity-40" }, 'Save as draft'),
       RC('button', { onClick: onCancel, className: "disp text-sm border border-line bg-white px-4 py-2 hover:bg-imgbg" }, "Cancel"),
       problems.length > 0 && RC('span', { className: "text-xs text-metal" }, problems[0])));
 }
 
 /* ---------- One PO: status, payments, lines, receiving, history ---------- */
-function PoDetail({ id, profile, refData, onBack }) {
+const PO_LOG_FIELDS = { status: 'status', deposit_mode: 'payment terms', deposit_pct: 'deposit %', deposit_amount: 'deposit', balance_amount: 'balance',
+  deposit_paid_on: 'deposit paid on', balance_paid_on: 'balance paid on', expected_ready_date: 'expected ready', supplier_ref: 'supplier ref', notes: 'notes',
+  submitted_at: 'submitted for approval', cancel_reason: 'cancel reason', cancel_request_reason: 'cancellation request', brand: 'brand', destination_code: 'destination',
+  qty: 'qty', unit_cost: 'unit cost', qty_received: 'qty received', description: 'description', cost_note: '$0 reason', sku_code: 'SKU' };
+const poLogVal = (k, v) => v == null || v === '' ? '—' : k === 'status' ? (PO_STATUS_LABEL[v] || v) : k === 'unit_cost' ? poUnit(v) : (k === 'deposit_amount' || k === 'balance_amount') ? poMoney2(v)
+  : k === 'submitted_at' ? 'yes' : /_on$|_date$/.test(k) ? poDate(v) : String(v).length > 40 ? String(v).slice(0, 40) + '…' : String(v);
+
+function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
   const canApprove = !!profile.can_approve;
-  const ref = refData || { suppliers: [], locations: [], skus: [], agreed: [], lastPrices: {} };
+  const ref = refData || { suppliers: [], locations: [], skus: [], skuByCode: {}, agreed: [], lastPrices: {}, supplierSkus: {} };
   const [po, setPo] = useState(null);
   const [lines, setLines] = useState([]);
   const [siblings, setSiblings] = useState([]);
+  const [links, setLinks] = useState({ replaces: [], replacedBy: [] });
   const [log, setLog] = useState([]);
   const [names, setNames] = useState({});
   const [edit, setEdit] = useState({});
+  const [terms, setTerms] = useState({ mode: 'default', pct: '', amount: '' });
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [cancelBox, setCancelBox] = useState(null); // {reason, scope}
+  const [linkPick, setLinkPick] = useState('');
+  const [allPos, setAllPos] = useState([]);
   const [newLine, setNewLine] = useState({ sku: '', desc: '', qty: '', cost: '' });
+  const [newCharge, setNewCharge] = useState({ desc: '', cat: 'Packaging', amount: '' });
   const load = useCallback(async () => {
     try {
       const { data: p } = await withRetry(() => sb.from('po_summary').select('*').eq('id', id).single());
-      const [{ data: ls }, { data: sib }, { data: lg }, { data: ppl }] = await Promise.all([
+      const [{ data: ls }, { data: sib }, { data: lg }, { data: ppl }, { data: rp }, { data: everything }] = await Promise.all([
         withRetry(() => sb.from('po_lines').select('*').eq('po_id', id).order('sort_order').order('created_at')),
         withRetry(() => sb.from('purchase_orders').select('id,po_number,status').eq('order_no', p.order_no).neq('id', id)),
-        withRetry(() => sb.from('erp_activity_log').select('id,table_name,action,changed_by,changed_at,old_data,new_data').eq('record_id', id).order('changed_at', { ascending: false }).limit(30)),
-        withRetry(() => sb.from('user_profiles').select('id,full_name'))
+        withRetry(() => sb.from('erp_activity_log').select('id,table_name,record_id,action,changed_by,changed_at,old_data,new_data')
+          .or('record_id.eq.' + id + ',new_data->>po_id.eq.' + id + ',old_data->>po_id.eq.' + id).order('changed_at', { ascending: false }).limit(60)),
+        withRetry(() => sb.from('user_profiles').select('id,full_name')),
+        withRetry(() => sb.from('po_replacements').select('old_po_id,new_po_id').or('old_po_id.eq.' + id + ',new_po_id.eq.' + id)),
+        withRetry(() => sb.from('purchase_orders').select('id,po_number,status,order_no').order('order_no', { ascending: false }))
       ]);
+      const byId = {};
+      (everything || []).forEach(x => { byId[x.id] = x; });
+      setAllPos(everything || []);
       setPo(p);
       setLines(ls || []);
       setSiblings(sib || []);
       setLog(lg || []);
+      setLinks({
+        replaces: (rp || []).filter(r => r.new_po_id === id).map(r => byId[r.old_po_id]).filter(Boolean),
+        replacedBy: (rp || []).filter(r => r.old_po_id === id).map(r => byId[r.new_po_id]).filter(Boolean)
+      });
       const m = {};
       (ppl || []).forEach(u => { m[u.id] = u.full_name; });
       setNames(m);
@@ -5551,6 +5762,8 @@ function PoDetail({ id, profile, refData, onBack }) {
         supplier_ref: p.supplier_ref || '', expected_ready_date: p.expected_ready_date || '', notes: p.notes || '',
         deposit_paid_on: p.deposit_paid_on || '', balance_paid_on: p.balance_paid_on || ''
       });
+      setTerms(p.deposit_mode === 'amount' ? { mode: 'amount', pct: '', amount: p.deposit_amount != null ? String(p.deposit_amount) : '' }
+        : p.deposit_pct == null ? { mode: 'default', pct: '', amount: '' } : { mode: 'pct', pct: String(Number(p.deposit_pct)), amount: '' });
     } catch (e) {
       setMsg({ tone: 'error', text: 'Could not load this PO: ' + poErr(e) });
     }
@@ -5559,12 +5772,23 @@ function PoDetail({ id, profile, refData, onBack }) {
   if (!po) return RC('div', { className: "flex-1 p-6" }, msg ? RC('div', { className: "text-error" }, msg.text) : RC('div', { className: "text-metal disp" }, "Loading PO…"));
 
   const isDraft = po.status === 'draft';
+  const isCancelled = po.status === 'cancelled';
+  const locked = isCancelled;
+  const supplier = ref.suppliers.find(s => s.id === po.supplier_id);
+  const supCode = po.supplier_code || (supplier || {}).short_code;
   const total = lines.reduce((s, l) => s + l.qty * Number(l.unit_cost), 0);
-  const depPct = Number(po.deposit_pct) || 0;
-  const deposit = po.deposit_amount != null ? Number(po.deposit_amount) : Math.round(total * depPct) / 100;
+  const deposit = po.deposit_amount != null ? Number(po.deposit_amount) : po.deposit_mode === 'amount' ? 0 : Math.round(total * (Number(po.deposit_pct) || 0)) / 100;
   const balance = po.balance_amount != null ? Number(po.balance_amount) : total - deposit;
-  const supCode = (ref.suppliers.find(s => s.id === po.supplier_id) || {}).short_code;
   const receiving = ['shipped', 'received'].includes(po.status);
+  const skuLines = lines.filter(l => l.line_type !== 'charge');
+  const chargeLines = lines.filter(l => l.line_type === 'charge');
+  const units = skuLines.reduce((s, l) => s + l.qty, 0);
+  const noAgreed = skuLines.filter(l => l.agreed_unit_cost == null && !poIsPlaceholder(l.sku_code));
+  const openSiblings = siblings.filter(s => s.status !== 'cancelled');
+  const prev = poPrevStep(po.status);
+  const next = PO_NEXT[po.status];
+  const shippedUnpaid = receiving && !po.balance_paid_on && balance > 0;
+  const termsSet = po.deposit_mode === 'amount' ? po.deposit_amount != null : po.deposit_pct != null;
 
   const run = async (fn, okText) => {
     setBusy(true);
@@ -5578,85 +5802,181 @@ function PoDetail({ id, profile, refData, onBack }) {
     }
     setBusy(false);
   };
-  const upd = async patch => { const { error } = await sb.from('purchase_orders').update(patch).eq('id', id); if (error) throw error; };
-  const setStatus = next => run(async () => {
-    const patch = { status: next };
-    if (next === 'approved') {
-      if (!lines.length) throw new Error('Add at least one line before approving.');
-      patch.deposit_amount = Math.round(total * depPct) / 100;
-      patch.balance_amount = Math.round((total - patch.deposit_amount) * 100) / 100;
-    }
-    await upd(patch);
-  }, 'Status changed to ' + PO_STATUS_LABEL[next] + '.');
+  const upd = async (patch, which) => { const { error } = await sb.from('purchase_orders').update(patch).eq('id', which || id); if (error) throw error; };
+  const setStatus = nextStatus => {
+    if (nextStatus === 'in_production' && !po.expected_ready_date) { setMsg({ tone: 'error', text: 'Add the expected ready date (and Save details) before moving to In production.' }); return; }
+    if (nextStatus === 'approved' && !termsSet) { setMsg({ tone: 'error', text: 'Set the payment terms before approving.' }); return; }
+    if (nextStatus === 'approved' && noAgreed.length && !window.confirm('No agreed price on file for ' + noAgreed.map(l => l.sku_code).join(', ') + '.\nHave you confirmed the unit cost?')) return;
+    run(() => upd({ status: nextStatus }), 'Status changed to ' + PO_STATUS_LABEL[nextStatus] + '.');
+  };
+  const undo = () => {
+    if (!window.confirm('Move ' + po.po_number + ' back from ' + PO_STATUS_LABEL[po.status] + ' to ' + PO_STATUS_LABEL[prev] + '?')) return;
+    run(() => upd({ status: prev }), 'Moved back to ' + PO_STATUS_LABEL[prev] + '.');
+  };
+  const submitForApproval = () => {
+    if (!termsSet) { setMsg({ tone: 'error', text: 'Set the payment terms first (' + (po.supplier_name || 'this supplier') + ' has none by default).' }); return; }
+    if (!lines.length) { setMsg({ tone: 'error', text: 'Add at least one line first.' }); return; }
+    run(() => upd({ submitted_at: new Date().toISOString(), submitted_by: profile.id || null }), 'Submitted. The approver gets a Slack alert.');
+  };
+  const saveTerms = () => {
+    const tp = poTermsProblem(supplier, terms);
+    if (tp) { setMsg({ tone: 'error', text: tp }); return; }
+    run(() => upd(poTermsFields(supplier, terms)), 'Payment terms saved.');
+  };
   const saveDetails = () => run(() => upd({
     supplier_ref: edit.supplier_ref || null, expected_ready_date: edit.expected_ready_date || null, notes: edit.notes || null,
     deposit_paid_on: edit.deposit_paid_on || null, balance_paid_on: edit.balance_paid_on || null
   }), 'Saved.');
-  const saveLine = (l, patch) => run(async () => { const { error } = await sb.from('po_lines').update(patch).eq('id', l.id); if (error) throw error; });
+  const saveLine = (l, patch) => run(async () => {
+    if (patch.unit_cost === 0 && !l.cost_note) {
+      const why = window.prompt('Why is ' + (l.sku_code || l.description) + ' $0? (e.g. free sample)');
+      if (!why || !why.trim()) throw new Error('A $0 unit cost needs a reason.');
+      patch.cost_note = why.trim();
+    }
+    const { error } = await sb.from('po_lines').update(patch).eq('id', l.id); if (error) throw error;
+  });
   const delLine = l => run(async () => { const { error } = await sb.from('po_lines').delete().eq('id', l.id); if (error) throw error; }, 'Line removed.');
   const addLine = () => run(async () => {
     if (!newLine.sku.trim() || !(parseInt(newLine.qty, 10) > 0) || newLine.cost === '') throw new Error('SKU, quantity and unit cost are needed.');
+    let note = null;
+    if (num(newLine.cost) === 0) { note = window.prompt('Why is it $0? (e.g. free sample)'); if (!note || !note.trim()) throw new Error('A $0 unit cost needs a reason.'); }
     const { error } = await sb.from('po_lines').insert({
-      po_id: id, sku_code: newLine.sku.trim(), description: newLine.desc || null, qty: parseInt(newLine.qty, 10), unit_cost: num(newLine.cost),
-      sort_order: lines.length + 1
+      po_id: id, line_type: 'sku', sku_code: newLine.sku.trim(), description: newLine.desc || null, qty: parseInt(newLine.qty, 10), unit_cost: num(newLine.cost),
+      cost_note: note, sort_order: lines.length + 1
     });
     if (error) throw error;
     setNewLine({ sku: '', desc: '', qty: '', cost: '' });
   }, 'Line added.');
+  const addCharge = () => run(async () => {
+    if (!newCharge.desc.trim() || !(num(newCharge.amount) > 0)) throw new Error('A description and an amount are needed.');
+    const { error } = await sb.from('po_lines').insert({ po_id: id, line_type: 'charge', description: newCharge.desc.trim(), charge_category: newCharge.cat, qty: 1, unit_cost: num(newCharge.amount), sort_order: 900 + chargeLines.length });
+    if (error) throw error;
+    setNewCharge({ desc: '', cat: 'Packaging', amount: '' });
+  }, 'Charge added.');
   const receiveAll = () => run(async () => {
-    for (const l of lines) {
+    for (const l of skuLines) {
       if (l.qty_received !== l.qty) { const { error } = await sb.from('po_lines').update({ qty_received: l.qty }).eq('id', l.id); if (error) throw error; }
     }
   }, 'All lines marked as received in full.');
+  const doCancel = () => {
+    const reason = (cancelBox.reason || '').trim();
+    const targets = [{ id, status: po.status, po_number: po.po_number }].concat(cancelBox.scope === 'order' ? openSiblings : []);
+    if (!reason && targets.some(t => t.status !== 'draft')) { setMsg({ tone: 'error', text: 'Give a reason to cancel.' }); return; }
+    const requested = [];
+    run(async () => {
+      for (const t of targets) {
+        if (canApprove || t.status === 'draft') await upd({ status: 'cancelled', cancel_reason: reason || null }, t.id);
+        else { await upd({ cancel_requested_at: new Date().toISOString(), cancel_requested_by_name: profile.full_name || null, cancel_request_reason: reason }, t.id); requested.push(t.po_number); }
+      }
+      setCancelBox(null);
+    }, requested.length === 0 ? 'Cancelled ' + targets.map(t => t.po_number).join(', ') + '.' : 'Cancellation requested. An approver gets a Slack alert.');
+  };
+  const restore = () => {
+    const back = po.status_before_cancel || 'draft';
+    if (!window.confirm('Restore ' + po.po_number + ' to ' + PO_STATUS_LABEL[back] + '?')) return;
+    run(() => upd({ status: back }), 'Restored to ' + PO_STATUS_LABEL[back] + '.');
+  };
+  const startReplace = () => onReplace({
+    brand: po.brand, supplierId: po.supplier_id, dests: [po.destination_code], supplierRef: po.supplier_ref || '', readyDate: po.expected_ready_date || '',
+    notes: 'Replaces ' + po.po_number,
+    terms: po.deposit_mode === 'amount' ? { mode: 'amount', pct: '', amount: po.deposit_amount != null ? String(po.deposit_amount) : '' }
+      : po.deposit_pct == null ? { mode: 'default', pct: '', amount: '' } : { mode: 'pct', pct: String(Number(po.deposit_pct)), amount: '' },
+    lines: skuLines.map((l, i) => ({ key: i + 1, sku: l.sku_code, desc: l.description || '', cost: String(Number(l.unit_cost)), src: '', note: l.cost_note || '', qty: { [po.destination_code]: String(l.qty) } })),
+    charges: chargeLines.map((c, i) => ({ key: i + 1, desc: c.description || '', cat: c.charge_category || 'Other', amount: String(Number(c.unit_cost)), dest: po.destination_code })),
+    replaces: [{ id: po.id, po_number: po.po_number, status: po.status }]
+  });
+  const addLink = () => run(async () => {
+    if (!linkPick) throw new Error('Pick the old PO first.');
+    const { error } = await sb.from('po_replacements').insert({ old_po_id: linkPick, new_po_id: id });
+    if (error) throw error;
+    setLinkPick('');
+  }, 'Linked.');
   const onNewSku = code => {
-    const s = ref.skus.find(x => x.sku_code === code.trim());
+    const s = ref.skuByCode[code.trim()];
     const sug = poSuggestPrice(ref, code, supCode);
     setNewLine(n => ({ ...n, sku: code, desc: s ? [s.product_title, s.variant_title].filter(Boolean).join(' · ') : n.desc, cost: sug && n.cost === '' ? String(sug.price) : n.cost }));
   };
-  const next = PO_NEXT[po.status];
   const btn = "disp text-sm font-semibold px-4 py-2 disabled:opacity-40 ";
+  const who = r => names[r.changed_by] || (r.changed_by ? 'Someone' : 'Import');
   const describe = r => {
+    const o = r.old_data || {}, n = r.new_data || {};
+    const changes = keys => keys.filter(k => PO_LOG_FIELDS[k] && JSON.stringify(o[k]) !== JSON.stringify(n[k]))
+      .map(k => PO_LOG_FIELDS[k] + ' ' + poLogVal(k, o[k]) + ' → ' + poLogVal(k, n[k]));
     if (r.table_name === 'purchase_orders') {
       if (r.action === 'INSERT') return 'Created PO';
-      const o = r.old_data || {}, n = r.new_data || {};
-      const ch = Object.keys(n).filter(k => !['updated_at', 'approved_at', 'approved_by'].includes(k) && JSON.stringify(o[k]) !== JSON.stringify(n[k]));
-      if (ch.includes('status')) return 'Status: ' + (PO_STATUS_LABEL[o.status] || o.status) + ' → ' + (PO_STATUS_LABEL[n.status] || n.status);
-      return 'Changed ' + ch.map(k => k.replace(/_/g, ' ')).join(', ');
+      if (n.status === 'cancelled' && o.status !== 'cancelled') return 'Cancelled' + (n.cancel_reason ? ': ' + n.cancel_reason : '');
+      if (n.cancel_requested_at && !o.cancel_requested_at) return 'Asked to cancel: ' + (n.cancel_request_reason || '');
+      const keys = Object.keys(n).filter(k => k !== 'submitted_at' && k !== 'cancel_reason');
+      const c = changes(keys);
+      if (n.submitted_at && !o.submitted_at) c.unshift('Submitted for approval');
+      return c.length ? c.join('; ') : 'Updated';
     }
-    const d = r.new_data || r.old_data || {};
-    return (r.action === 'INSERT' ? 'Added line ' : r.action === 'DELETE' ? 'Removed line ' : 'Changed line ') + (d.sku_code || '');
+    const d = r.action === 'DELETE' ? o : n;
+    const label = d.line_type === 'charge' ? 'charge "' + (d.description || '') + '"' : 'line ' + (d.sku_code || '');
+    if (r.action === 'INSERT') return 'Added ' + label + ' · ' + n.qty + ' × ' + poUnit(n.unit_cost);
+    if (r.action === 'DELETE') return 'Removed ' + label;
+    const c = changes(Object.keys(n));
+    return 'Changed ' + label + (c.length ? ': ' + c.join('; ') : '');
   };
+  const linkOptions = allPos.filter(x => x.id !== id && !links.replaces.some(r => r.id === x.id));
 
   return RC('div', { className: "flex-1 overflow-auto p-6" },
     RC('button', { onClick: onBack, className: "disp text-xs text-metal hover:text-ink mb-1" }, "← Purchase orders"),
-    RC('div', { className: "flex items-start justify-between mb-4" },
+    RC('div', { className: "flex items-start justify-between mb-4 gap-4" },
       RC('div', null,
-        RC('h1', { className: "disp text-2xl font-bold flex items-center gap-3" }, po.po_number, RC(Badge, { tone: PO_TONE[po.status] }, PO_STATUS_LABEL[po.status])),
+        RC('h1', { className: "disp text-2xl font-bold flex items-center gap-3 flex-wrap" }, po.po_number, RC(Badge, { tone: PO_TONE[po.status] }, PO_STATUS_LABEL[po.status]),
+          isDraft && po.submitted_at && RC(Badge, { tone: 'warn' }, 'waiting for approval'),
+          po.payment_status && RC(Badge, { tone: po.payment_status === 'paid' ? 'success' : shippedUnpaid ? 'error' : 'warn' }, PO_PAY_LABEL[po.payment_status])),
         RC('div', { className: "text-sm text-metal" }, po.supplier_name + ' → ' + po.destination_name + ' · ordered ' + poDate(po.order_date) + (po.created_by_name ? ' · raised by ' + po.created_by_name : '') + (po.approved_at ? ' · approved by ' + (names[po.approved_by] || '—') + ' on ' + poDate(po.approved_at) : '')),
-        siblings.length > 0 && RC('div', { className: "text-xs text-metal mt-1" }, 'Same order: ', siblings.map(s => s.po_number + ' (' + (PO_STATUS_LABEL[s.status] || s.status).toLowerCase() + ')').join(', '))),
-      RC('div', { className: "flex gap-2" },
+        siblings.length > 0 && RC('div', { className: "text-xs text-metal mt-1" }, 'Same order: ', siblings.map((s, i) => RC('span', { key: s.id }, i > 0 && ', ', RC('button', { onClick: () => onOpen(s.id), className: "underline" }, s.po_number), ' (' + (PO_STATUS_LABEL[s.status] || s.status).toLowerCase() + ')'))),
+        links.replaces.length > 0 && RC('div', { className: "text-xs text-metal mt-1" }, 'Replaces: ', links.replaces.map((s, i) => RC('span', { key: s.id }, i > 0 && ', ', RC('button', { onClick: () => onOpen(s.id), className: "underline" }, s.po_number)))),
+        links.replacedBy.length > 0 && RC('div', { className: "text-xs text-error mt-1" }, 'Replaced by: ', links.replacedBy.map((s, i) => RC('span', { key: s.id }, i > 0 && ', ', RC('button', { onClick: () => onOpen(s.id), className: "underline" }, s.po_number))))),
+      RC('div', { className: "flex gap-2 flex-wrap justify-end" },
+        isDraft && !po.submitted_at && RC('button', { onClick: submitForApproval, disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, "Submit for approval"),
         isDraft && canApprove && RC('button', { onClick: () => setStatus('approved'), disabled: busy, className: btn + "bg-success text-white" }, "Approve"),
-        isDraft && !canApprove && RC('span', { className: "text-sm text-metal self-center" }, "Waiting for an approver"),
+        isDraft && !canApprove && po.submitted_at && RC('span', { className: "text-sm text-metal self-center" }, "Waiting for an approver"),
         next && RC('button', { onClick: () => setStatus(next), disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, 'Mark as ' + PO_STATUS_LABEL[next].toLowerCase()),
-        ['draft', 'approved', 'sent'].includes(po.status) && RC('button', {
-          onClick: () => { if (window.__poConfirmCancel === id) { window.__poConfirmCancel = null; setStatus('cancelled'); } else { window.__poConfirmCancel = id; setMsg({ tone: 'warn', text: 'Click "Cancel PO" again to confirm.' }); } },
-          disabled: busy, className: btn + "border border-error text-error bg-white"
-        }, "Cancel PO"))),
+        !isDraft && !isCancelled && prev && (prev !== 'draft' || canApprove) && RC('button', { onClick: undo, disabled: busy, className: btn + "border border-line bg-white", title: 'Clicked by mistake? Go back one step.' }, '↶ Back to ' + PO_STATUS_LABEL[prev].toLowerCase()),
+        !isCancelled && RC('button', { onClick: startReplace, disabled: busy, className: btn + "border border-line bg-white" }, "Replace PO"),
+        !isCancelled && !['received', 'closed'].includes(po.status) && RC('button', {
+          onClick: () => setCancelBox(cancelBox ? null : { reason: po.cancel_request_reason || '', scope: 'one' }), disabled: busy, className: btn + "border border-error text-error bg-white"
+        }, isDraft || canApprove ? "Cancel PO" : "Request cancellation"),
+        isCancelled && canApprove && RC('button', { onClick: restore, disabled: busy, className: btn + "border border-line bg-white" }, 'Restore'))),
+    isCancelled && RC('div', { className: "bg-error/10 text-sm px-4 py-2 mb-4" }, 'Cancelled' + (po.cancelled_by ? ' by ' + (names[po.cancelled_by] || 'someone') : '') + (po.cancelled_at ? ' on ' + poDate(po.cancelled_at) : '') + (po.cancel_reason ? ': ' + po.cancel_reason : '') + '. This PO is locked.' + (canApprove ? '' : ' An approver can restore it.')),
+    !isCancelled && po.cancel_requested_at && RC('div', { className: "bg-error/10 text-sm px-4 py-2 mb-4" }, (po.cancel_requested_by_name || 'Someone') + ' asked to cancel this PO on ' + poDate(po.cancel_requested_at) + ': ' + (po.cancel_request_reason || '') + (canApprove ? ' Use "Cancel PO" to confirm.' : ' Waiting for an approver.')),
+    cancelBox && RC('div', { className: "bg-white border border-error p-4 mb-4" },
+      RC('div', { className: "disp text-sm font-semibold mb-2" }, isDraft || canApprove ? 'Cancel ' + po.po_number : 'Request cancellation of ' + po.po_number),
+      openSiblings.length > 0 && RC('div', { className: "flex gap-4 text-sm mb-2" },
+        RC('label', { className: "flex items-center gap-1" }, RC('input', { type: 'radio', checked: cancelBox.scope === 'one', onChange: () => setCancelBox({ ...cancelBox, scope: 'one' }) }), 'This PO only'),
+        RC('label', { className: "flex items-center gap-1" }, RC('input', { type: 'radio', checked: cancelBox.scope === 'order', onChange: () => setCancelBox({ ...cancelBox, scope: 'order' }) }), 'Whole order (' + [po.po_number].concat(openSiblings.map(s => s.po_number)).join(', ') + ')')),
+      RC('textarea', { rows: 2, value: cancelBox.reason, onChange: e => setCancelBox({ ...cancelBox, reason: e.target.value }), placeholder: isDraft ? 'Reason (optional for drafts)' : 'Reason (needed)', className: poInput }),
+      RC('div', { className: "flex gap-2 mt-2" },
+        RC('button', { onClick: doCancel, disabled: busy, className: btn + "bg-error text-white" }, isDraft || canApprove ? 'Confirm cancel' : 'Send request'),
+        RC('button', { onClick: () => setCancelBox(null), className: btn + "border border-line bg-white" }, 'Keep PO'))),
     msg && RC('div', { className: "text-sm px-4 py-2 mb-4 " + (msg.tone === 'error' ? 'bg-error/10 text-error' : msg.tone === 'warn' ? 'bg-warn/20' : 'bg-success/15 text-ink') }, msg.text),
     RC('div', { className: "grid grid-cols-4 gap-3 mb-4" },
-      RC(PoTile, { label: "PO value", value: poMoney(total), sub: lines.reduce((s, l) => s + l.qty, 0).toLocaleString('en-US') + ' units' }),
-      RC(PoTile, { label: "Deposit (" + depPct + "%)", value: poMoney(deposit), sub: po.deposit_paid_on ? 'Paid ' + poDate(po.deposit_paid_on) : 'Not marked paid', tone: !isDraft && !po.deposit_paid_on && po.status !== 'cancelled' ? 'warn' : null }),
-      RC(PoTile, { label: "Balance", value: poMoney(balance), sub: po.balance_paid_on ? 'Paid ' + poDate(po.balance_paid_on) : 'Not marked paid' }),
-      RC(PoTile, { label: "Received", value: Number(po.units_received || 0).toLocaleString('en-US') + ' / ' + lines.reduce((s, l) => s + l.qty, 0).toLocaleString('en-US'), sub: po.expected_ready_date ? 'Ready ' + poDate(po.expected_ready_date) : null })),
+      RC(PoTile, { label: "PO value", value: poMoney2(total), sub: units.toLocaleString('en-US') + ' units' + (chargeLines.length ? ' + ' + poMoney2(chargeLines.reduce((s, c) => s + c.qty * Number(c.unit_cost), 0)) + ' other charges' : '') }),
+      RC(PoTile, { label: po.deposit_mode === 'amount' ? 'Deposit (fixed amount)' : 'Deposit (' + (po.deposit_pct != null ? Number(po.deposit_pct) + '%' : 'terms not set') + ')', value: poMoney2(deposit), sub: po.deposit_paid_on ? 'Paid ' + poDate(po.deposit_paid_on) : 'Not marked paid', tone: po.payment_status === 'deposit_due' || !termsSet ? 'warn' : null }),
+      RC(PoTile, { label: "Balance", value: poMoney2(balance), sub: po.balance_paid_on ? 'Paid ' + poDate(po.balance_paid_on) : shippedUnpaid ? 'Shipped: balance due now' : 'Not marked paid', tone: shippedUnpaid ? 'error' : null }),
+      RC(PoTile, { label: "Received", value: Number(po.units_received || 0).toLocaleString('en-US') + ' / ' + units.toLocaleString('en-US'), sub: po.expected_ready_date ? 'Ready ' + poDate(po.expected_ready_date) : 'No ready date yet' })),
+    isDraft && RC('div', { className: "bg-white border border-line p-4 mb-4 grid grid-cols-4 gap-4 items-end" },
+      RC(PoField, { label: "Payment terms" }, RC(PoTermsPicker, { supplier, value: terms, onChange: setTerms, allowAmount: true })),
+      RC('button', { onClick: saveTerms, disabled: busy, className: btn + "border border-ink bg-white" }, "Save terms"),
+      RC('div', { className: "col-span-2 text-xs text-metal" }, "Deposit and balance are worked out from the lines when the PO is approved. Terms lock after approval.")),
     RC('div', { className: "bg-white border border-line p-4 grid grid-cols-5 gap-4 mb-4 items-end" },
-      RC(PoField, { label: "Supplier ref" }, RC('input', { value: edit.supplier_ref, onChange: e => setEdit({ ...edit, supplier_ref: e.target.value }), className: poInput })),
-      RC(PoField, { label: "Expected ready" }, RC('input', { type: 'date', value: edit.expected_ready_date, onChange: e => setEdit({ ...edit, expected_ready_date: e.target.value }), className: poInput })),
-      RC(PoField, { label: "Deposit paid on" }, RC('input', { type: 'date', value: edit.deposit_paid_on, onChange: e => setEdit({ ...edit, deposit_paid_on: e.target.value }), className: poInput })),
-      RC(PoField, { label: "Balance paid on" }, RC('input', { type: 'date', value: edit.balance_paid_on, onChange: e => setEdit({ ...edit, balance_paid_on: e.target.value }), className: poInput })),
-      RC('button', { onClick: saveDetails, disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, "Save details"),
-      RC('div', { className: "col-span-5" }, RC(PoField, { label: "Notes" }, RC('textarea', { rows: 2, value: edit.notes, onChange: e => setEdit({ ...edit, notes: e.target.value }), className: poInput })))),
+      RC(PoField, { label: "Supplier ref" }, RC('input', { disabled: locked, value: edit.supplier_ref, onChange: e => setEdit({ ...edit, supplier_ref: e.target.value }), className: poInput })),
+      RC(PoField, { label: "Expected ready", hint: ['draft', 'approved', 'sent'].includes(po.status) ? 'Needed before In production' : null }, RC('input', { disabled: locked, type: 'date', value: edit.expected_ready_date, onChange: e => setEdit({ ...edit, expected_ready_date: e.target.value }), className: poInput })),
+      RC(PoField, { label: "Deposit paid on" }, RC('input', { disabled: locked || isDraft, type: 'date', value: edit.deposit_paid_on, onChange: e => setEdit({ ...edit, deposit_paid_on: e.target.value }), className: poInput })),
+      RC(PoField, { label: "Balance paid on" }, RC('input', { disabled: locked || isDraft, type: 'date', value: edit.balance_paid_on, onChange: e => setEdit({ ...edit, balance_paid_on: e.target.value }), className: poInput })),
+      !locked && RC('button', { onClick: saveDetails, disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, "Save details"),
+      RC('div', { className: "col-span-5" }, RC(PoField, { label: "Notes" }, RC('textarea', { disabled: locked, rows: 2, value: edit.notes, onChange: e => setEdit({ ...edit, notes: e.target.value }), className: poInput }))),
+      isDraft && RC('div', { className: "col-span-5 flex items-end gap-2" },
+        RC(PoField, { label: "Link an old PO this one replaces" },
+          RC('select', { value: linkPick, onChange: e => setLinkPick(e.target.value), className: poInput + " w-72" },
+            RC('option', { value: '' }, 'Choose…'), linkOptions.map(x => RC('option', { key: x.id, value: x.id }, x.po_number + ' (' + (PO_STATUS_LABEL[x.status] || x.status).toLowerCase() + ')')))),
+        RC('button', { onClick: addLink, disabled: busy || !linkPick, className: "disp text-xs border border-line bg-white px-3 py-2 hover:bg-imgbg disabled:opacity-40" }, 'Link'))),
     RC('div', { className: "flex items-center justify-between mb-2" },
-      RC('div', { className: "disp text-sm font-semibold" }, "Lines" + (isDraft ? '' : ' (locked after approval)')),
+      RC('div', { className: "disp text-sm font-semibold" }, "Lines" + (isDraft ? '' : isCancelled ? ' (cancelled)' : ' (locked after approval)')),
       receiving && RC('button', { onClick: receiveAll, disabled: busy, className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-imgbg" }, "Mark all received in full")),
     RC('datalist', { id: 'po-sku-list-d' }, ref.skus.filter(s => s.sku_code.startsWith(po.brand + '-')).map(s => RC('option', { key: s.id, value: s.sku_code }, [s.product_title, s.variant_title].filter(Boolean).join(' · ')))),
     RC('table', { className: "w-full text-sm border border-line bg-white mb-6" },
@@ -5671,38 +5991,55 @@ function PoDetail({ id, profile, refData, onBack }) {
           RC('th', { className: "text-right px-3 py-2" }, "Received"),
           RC('th', { className: "w-8" }))),
       RC('tbody', null,
-        lines.map(l => {
+        skuLines.map(l => {
           const diff = l.agreed_unit_cost != null && Number(l.unit_cost) !== Number(l.agreed_unit_cost);
-          return RC('tr', { key: l.id, className: "border-t border-line" },
-            RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, l.sku_code, !l.sku_id && RC(Badge, { tone: 'warn', className: "ml-2" }, 'not linked')),
-            RC('td', { className: "px-3 py-2 text-xs text-metal" }, l.description || '—'),
+          const ws = isCancelled ? [] : poLineWarnings(ref, { code: l.sku_code, brand: po.brand, supplierCode: supCode, supplierName: po.supplier_name, cost: null, hasAgreed: l.agreed_unit_cost != null });
+          return RC('tr', { key: l.id, className: "border-t border-line align-top" },
+            RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, l.sku_code, !l.sku_id && !poIsPlaceholder(l.sku_code) && RC(Badge, { tone: 'warn', className: "ml-2" }, 'not linked'), RC(PoWarnings, { list: ws.filter(w => w.kind !== 'unknown') })),
+            RC('td', { className: "px-3 py-2 text-xs text-metal" }, l.description || '—', l.cost_note && RC('div', { className: "text-[11px] text-ink" }, '$0 reason: ' + l.cost_note)),
             RC('td', { className: "px-3 py-2 num text-right" }, isDraft
-              ? RC('input', { type: 'number', min: 1, defaultValue: l.qty, onBlur: e => { const v = parseInt(e.target.value, 10); if (v > 0 && v !== l.qty) saveLine(l, { qty: v }); }, className: "border border-line px-2 py-1 w-24 text-right" })
+              ? RC('input', { type: 'number', min: 1, defaultValue: l.qty, key: l.id + ':q:' + l.qty, onBlur: e => { const v = parseInt(e.target.value, 10); if (v > 0 && v !== l.qty) saveLine(l, { qty: v }); }, className: "border border-line px-2 py-1 w-24 text-right" })
               : l.qty.toLocaleString('en-US')),
             RC('td', { className: "px-3 py-2 num text-right" }, isDraft
-              ? RC('input', { type: 'number', step: 'any', min: 0, defaultValue: l.unit_cost, onBlur: e => { const v = num(e.target.value); if (e.target.value !== '' && v !== Number(l.unit_cost)) saveLine(l, { unit_cost: v }); }, className: "border border-line px-2 py-1 w-24 text-right" })
+              ? RC('input', { type: 'number', step: 'any', min: 0, defaultValue: l.unit_cost, key: l.id + ':c:' + l.unit_cost, onBlur: e => { const v = num(e.target.value); if (e.target.value !== '' && v !== Number(l.unit_cost)) saveLine(l, { unit_cost: v }); }, className: "border border-line px-2 py-1 w-24 text-right" })
               : poUnit(l.unit_cost)),
             RC('td', { className: "px-3 py-2 num text-right " + (diff ? 'text-error font-semibold' : 'text-metal') }, poUnit(l.agreed_unit_cost), diff && RC('div', { className: "text-[11px]" }, (Number(l.unit_cost) > Number(l.agreed_unit_cost) ? '+' : '') + poUnit(Number(l.unit_cost) - Number(l.agreed_unit_cost)).replace('$-', '-$') + ' vs agreed')),
-            RC('td', { className: "px-3 py-2 num text-right" }, poMoney(l.qty * Number(l.unit_cost))),
+            RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(l.qty * Number(l.unit_cost))),
             RC('td', { className: "px-3 py-2 num text-right" }, receiving
               ? RC('input', { type: 'number', min: 0, defaultValue: l.qty_received, key: l.id + ':' + l.qty_received, onBlur: e => { const v = parseInt(e.target.value, 10) || 0; if (v !== l.qty_received) saveLine(l, { qty_received: v }); }, className: "border border-line px-2 py-1 w-24 text-right" + (l.qty_received !== l.qty ? ' border-warn' : '') })
               : (l.qty_received || 0).toLocaleString('en-US')),
             RC('td', { className: "px-2 py-2" }, isDraft && RC('button', { onClick: () => delLine(l), disabled: busy, className: "text-metal hover:text-error", title: 'Remove line' }, '✕')));
         }),
-        lines.length === 0 && RC('tr', null, RC('td', { colSpan: 8, className: "px-3 py-6 text-center text-metal" }, "No lines on this PO yet.")),
-        isDraft && RC('tr', { className: "border-t border-line bg-imgbg" },
-          RC('td', { className: "px-3 py-2" }, RC('input', { list: 'po-sku-list-d', value: newLine.sku, onChange: e => onNewSku(e.target.value), placeholder: po.brand + '-…', className: poInput })),
+        skuLines.length === 0 && RC('tr', null, RC('td', { colSpan: 8, className: "px-3 py-6 text-center text-metal" }, isDraft ? "No SKU lines yet." : "No SKU lines. An approver can move it back to draft to add them.")),
+        isDraft && RC('tr', { className: "border-t border-line bg-imgbg align-top" },
+          RC('td', { className: "px-3 py-2" }, RC('input', { list: 'po-sku-list-d', value: newLine.sku, onChange: e => onNewSku(e.target.value), placeholder: po.brand + '-…', className: poInput }),
+            RC(PoWarnings, { list: poLineWarnings(ref, { code: newLine.sku, brand: po.brand, supplierCode: supCode, supplierName: po.supplier_name, cost: newLine.cost, hasAgreed: poHasAgreed(ref, newLine.sku, supCode) }).filter(w => w.kind !== 'zero') })),
           RC('td', { className: "px-3 py-2" }, RC('input', { value: newLine.desc, onChange: e => setNewLine({ ...newLine, desc: e.target.value }), className: poInput })),
           RC('td', { className: "px-3 py-2" }, RC('input', { type: 'number', min: 1, value: newLine.qty, onChange: e => setNewLine({ ...newLine, qty: e.target.value }), className: poInput + " text-right" })),
           RC('td', { className: "px-3 py-2" }, RC('input', { type: 'number', step: 'any', min: 0, value: newLine.cost, onChange: e => setNewLine({ ...newLine, cost: e.target.value }), className: poInput + " text-right" })),
           RC('td', { colSpan: 3 }),
           RC('td', { className: "px-2 py-2" }, RC('button', { onClick: addLine, disabled: busy, className: "disp text-xs border border-line bg-white px-2 py-1 hover:bg-bone" }, "Add"))))),
+    (chargeLines.length > 0 || isDraft) && RC('div', { className: "disp text-sm font-semibold mb-2" }, "Other charges"),
+    (chargeLines.length > 0 || isDraft) && RC('table', { className: "w-full text-sm border border-line bg-white mb-6" },
+      RC('tbody', null,
+        chargeLines.map(c => RC('tr', { key: c.id, className: "border-t border-line first:border-t-0" },
+          RC('td', { className: "px-3 py-2" }, c.description),
+          RC('td', { className: "px-3 py-2 text-xs text-metal w-44" }, c.charge_category),
+          RC('td', { className: "px-3 py-2 num text-right w-36" }, isDraft
+            ? RC('input', { type: 'number', step: 'any', min: 0, defaultValue: c.unit_cost, key: c.id + ':c:' + c.unit_cost, onBlur: e => { const v = num(e.target.value); if (e.target.value !== '' && v !== Number(c.unit_cost)) saveLine(c, { unit_cost: v }); }, className: "border border-line px-2 py-1 w-28 text-right" })
+            : poMoney2(c.unit_cost)),
+          RC('td', { className: "px-2 py-2 w-8" }, isDraft && RC('button', { onClick: () => delLine(c), disabled: busy, className: "text-metal hover:text-error", title: 'Remove charge' }, '✕')))),
+        isDraft && RC('tr', { className: "border-t border-line bg-imgbg first:border-t-0" },
+          RC('td', { className: "px-3 py-2" }, RC('input', { value: newCharge.desc, onChange: e => setNewCharge({ ...newCharge, desc: e.target.value }), placeholder: 'e.g. Special gift box packaging', className: poInput })),
+          RC('td', { className: "px-3 py-2" }, RC('select', { value: newCharge.cat, onChange: e => setNewCharge({ ...newCharge, cat: e.target.value }), className: poInput }, PO_CHARGE_CATS.map(x => RC('option', { key: x, value: x }, x)))),
+          RC('td', { className: "px-3 py-2" }, RC('input', { type: 'number', min: 0, step: 'any', value: newCharge.amount, onChange: e => setNewCharge({ ...newCharge, amount: e.target.value }), placeholder: 'USD', className: poInput + " text-right" })),
+          RC('td', { className: "px-2 py-2" }, RC('button', { onClick: addCharge, disabled: busy, className: "disp text-xs border border-line bg-white px-2 py-1 hover:bg-bone" }, "Add"))))),
     RC('div', { className: "disp text-sm font-semibold mb-2" }, "History"),
     RC('div', { className: "bg-white border border-line text-sm" },
       log.length === 0 && RC('div', { className: "px-3 py-3 text-metal" }, "No changes logged yet. Lines imported from the old PO sheet do not show here."),
       log.map(r => RC('div', { key: r.id, className: "px-3 py-2 border-t border-line first:border-t-0 flex justify-between gap-4" },
         RC('span', null, describe(r)),
-        RC('span', { className: "text-metal whitespace-nowrap" }, (names[r.changed_by] || (r.changed_by ? 'Someone' : 'Import')) + ' · ' + new Date(r.changed_at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))))));
+        RC('span', { className: "text-metal whitespace-nowrap" }, who(r) + ' · ' + new Date(r.changed_at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))))));
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
