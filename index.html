@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v23 · add supplier</div>
+<div id="verbadge">v24 · edit weight</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1910,6 +1910,46 @@ function AddSupplier({ sku, configs, profile, onSaved, onClose }) {
       RC('button', { onClick: save, disabled: busy, className: "bg-ink text-bone disp font-semibold px-5 py-2 disabled:opacity-40" }, busy ? 'Saving…' : canApprove ? 'Add supplier' : 'Submit for approval'),
       RC('button', { onClick: onClose, disabled: busy, className: "disp px-4 py-2 border border-line bg-white" }, 'Cancel')));
 }
+/* EDIT WEIGHT (v24): change a SKU's weight without deleting and re-adding it */
+function SkuWeight({ sku, profile, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  const [val, setVal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const save = async () => {
+    const t = val.trim();
+    const grams = t === '' ? null : Number(t);
+    if (grams !== null && !(Number.isInteger(grams) && grams > 0)) return setErr('Enter whole grams, for example 250. Leave empty for no weight.');
+    setBusy(true); setErr('');
+    try {
+      const { data, error } = await sb.from('skus').update({ weight_grams: grams }).eq('id', sku.id).select('id');
+      if (error) throw error;
+      if (!data || !data.length) throw new Error('Nothing was changed. Reload and try again.');
+      setEditing(false);
+      onSaved && onSaved();
+    } catch (e) { setErr('Could not save the weight: ' + (e.message || 'unknown error')); }
+    setBusy(false);
+  };
+  const link = "disp text-xs text-slateblue hover:text-ink";
+  if (!editing) return RC('div', { className: "flex gap-3 items-center mt-2 text-sm" },
+    RC('span', { className: sku.weight_grams ? "num" : "text-error" }, sku.weight_grams ? 'Weight: ' + sku.weight_grams + ' g' : 'No weight'),
+    profile.role !== 'viewer' && RC('button', {
+      onClick: () => { setVal(sku.weight_grams ? String(sku.weight_grams) : ''); setErr(''); setEditing(true); },
+      className: link
+    }, sku.weight_grams ? 'Edit weight' : '+ Add weight'));
+  return RC('div', { className: "mt-2 text-sm" },
+    RC('div', { className: "flex gap-2 items-center flex-wrap" },
+      RC('span', null, 'Weight (g)'),
+      RC('input', {
+        autoFocus: true, value: val, inputMode: 'numeric',
+        onChange: e => setVal(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter') save(); if (e.key === 'Escape') setEditing(false); },
+        className: "border border-line bg-white px-2 py-1 num text-right", style: { width: 100 }
+      }),
+      RC('button', { onClick: save, disabled: busy, className: "disp text-xs bg-ink text-bone px-3 py-1.5 disabled:opacity-40" }, busy ? 'Saving…' : 'Save'),
+      RC('button', { onClick: () => setEditing(false), disabled: busy, className: link }, 'Cancel')),
+    err && RC('div', { className: "text-error mt-1" }, err));
+}
 function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
   const [addingFor, setAddingFor] = useState(null);
   const sorted = [...configs].sort((a, b) => supplierRank(a) - supplierRank(b) || (a.supplier_code || '').localeCompare(b.supplier_code || ''));
@@ -1918,7 +1958,8 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
-        RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code)),
+        RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code),
+        RC(SkuWeight, { key: sku.id, sku, profile, onSaved })),
       RC('div', { className: "flex gap-2 flex-wrap justify-end" }, profile.role !== 'viewer' && RC('button', {
         onClick: () => setAddingFor(sku.id),
         className: "disp text-xs border border-ink bg-ink text-bone px-3 py-2"
