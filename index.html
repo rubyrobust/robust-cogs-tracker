@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v27 · edit sku code</div>
+<div id="verbadge">v30 · suppliers for all</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1840,7 +1840,9 @@ const fmtUpdated = d => d ? new Date(d + 'T12:00:00').toLocaleDateString('en-GB'
 async function checkNoPending(configId) {
   const r = await sb.from('cost_history').select('id').eq('config_id', configId).eq('status', 'pending');
   if (r.error) throw r.error;
-  if (r.data && r.data.length) throw new Error('This supplier has a change waiting for approval. Approve or reject it first.');
+  const r2 = await sb.from('cost_history').select('id').eq('replaces_config_id', configId).eq('status', 'pending');
+  if (r2.error) throw r2.error;
+  if ((r.data && r.data.length) || (r2.data && r2.data.length)) throw new Error('This supplier already has a change waiting for approval.');
 }
 async function switchOffSupplier(configId) {
   const r = await sb.from('sku_supplier_configs').update({ active: false }).eq('id', configId).select('id');
@@ -1895,21 +1897,24 @@ function AddSupplier({ sku, configs, profile, onSaved, onClose, replace }) {
       const comp = ok(await sb.from('components').select('id').eq('name', 'Unit cost (supplier quote)').single());
       let cfg = ok(await sb.from('sku_supplier_configs').select('id,active').eq('sku_id', sku.id).eq('supplier_id', supplierId).maybeSingle());
       if (cfg && cfg.active) throw new Error('That supplier is already on this SKU. Change its cost in its own box.');
-      if (cfg && !canApprove) throw new Error('That supplier was switched off for this SKU. Ask an approver to add it back.');
+      if (cfg && !canApprove) {
+        const waiting = ok(await sb.from('cost_history').select('id').eq('config_id', cfg.id).eq('status', 'pending'));
+        if (waiting.length) throw new Error('That supplier is already waiting for approval on this SKU.');
+      }
       let line = null;
       const wasOff = !!cfg;
       if (wasOff) line = ok(await sb.from('recipe_line_items').select('id,unit_cost').eq('config_id', cfg.id).eq('component_id', comp.id).maybeSingle());
-      else cfg = ok(await sb.from('sku_supplier_configs').insert({ sku_id: sku.id, supplier_id: supplierId, active: true }).select('id').single());
+      else cfg = ok(await sb.from('sku_supplier_configs').insert({ sku_id: sku.id, supplier_id: supplierId, active: canApprove }).select('id').single());
       const oldCost = line ? Number(line.unit_cost) : null;
-      if (line) ok(await sb.from('recipe_line_items').update({ unit_cost: amount, fx_rate_to_eur: rate, is_included: true }).eq('id', line.id));
-      else line = ok(await sb.from('recipe_line_items').insert({ config_id: cfg.id, component_id: comp.id, unit_cost: amount, fx_rate_to_eur: rate, is_included: canApprove }).select('id').single());
+      if (line && canApprove) ok(await sb.from('recipe_line_items').update({ unit_cost: amount, fx_rate_to_eur: rate, is_included: true }).eq('id', line.id));
+      else if (!line) line = ok(await sb.from('recipe_line_items').insert({ config_id: cfg.id, component_id: comp.id, unit_cost: amount, fx_rate_to_eur: rate, is_included: canApprove }).select('id').single());
       ok(await sb.from('cost_history').insert(Object.assign({
         line_item_id: line.id, config_id: cfg.id, component_id: comp.id, old_cost: oldCost, new_cost: amount,
-        change_reason: reason.trim(), changed_by: uid, changed_by_name: profile.full_name, fx_rate_to_eur: rate
-      }, canApprove ? { status: 'approved', reviewed_by: uid, reviewed_at: new Date().toISOString() } : { status: 'pending', requested_action: 'add' })));
-      if (wasOff) ok(await sb.from('sku_supplier_configs').update({ active: true }).eq('id', cfg.id));
-      if (replace) await switchOffSupplier(replace.id);
-      if (!canApprove) window.alert('Sent for approval. The cost counts once an approver accepts it.');
+        change_reason: (replace ? 'Change supplier from ' + (replace.supplier_name || replace.supplier_code) + ' to ' : 'Add supplier ') + (sel === 'new' ? newName : (suppliers.find(x => x.id === sel) || {}).name) + ': ' + reason.trim(), changed_by: uid, changed_by_name: profile.full_name, fx_rate_to_eur: rate
+      }, canApprove ? { status: 'approved', reviewed_by: uid, reviewed_at: new Date().toISOString() } : { status: 'pending', requested_action: 'add', activates_config: true, replaces_config_id: replace ? replace.id : null })));
+      if (wasOff && canApprove) ok(await sb.from('sku_supplier_configs').update({ active: true }).eq('id', cfg.id));
+      if (replace && canApprove) await switchOffSupplier(replace.id);
+      if (!canApprove) window.alert(replace ? 'Sent for approval. The current supplier stays until an approver accepts.' : 'Sent for approval. The new supplier appears once an approver accepts.');
       onSaved && onSaved();
       onClose();
     } catch (e) {
@@ -1925,14 +1930,14 @@ function AddSupplier({ sku, configs, profile, onSaved, onClose, replace }) {
       field('Supplier', RC('select', { value: sel, onChange: e => setSel(e.target.value), className: box },
         RC('option', { value: '' }, 'Choose…'),
         suppliers.filter(x => x.active !== false && !taken.has(x.id)).map(x => RC('option', { key: x.id, value: x.id }, x.name)),
-        canApprove && RC('option', { value: 'new' }, '+ New supplier…'))),
+        RC('option', { value: 'new' }, '+ New supplier…'))),
       field('Unit cost (USD)', RC('input', { value: cost, onChange: e => setCost(e.target.value), inputMode: 'decimal', placeholder: '0.00', className: box + " num text-right" })),
       field('FX to EUR', RC('input', { value: fx, onChange: e => setFx(e.target.value), inputMode: 'decimal', className: box + " num text-center" }))),
     sel === 'new' && RC('div', { className: "mt-3" }, field('New supplier name', RC('input', { value: name, onChange: e => setName(e.target.value), className: box }))),
     RC('div', { className: "mt-3" }, field('Reason', RC('input', { value: reason, onChange: e => setReason(e.target.value), placeholder: 'e.g. Keepwin quote, Dec 2026', className: box }))),
     err && RC('div', { className: "text-error text-sm mt-3" }, err),
     RC('div', { className: "flex gap-3 mt-3" },
-      RC('button', { onClick: save, disabled: busy, className: "bg-ink text-bone disp font-semibold px-5 py-2 disabled:opacity-40" }, busy ? 'Saving…' : replace ? 'Change supplier' : canApprove ? 'Add supplier' : 'Submit for approval'),
+      RC('button', { onClick: save, disabled: busy, className: "bg-ink text-bone disp font-semibold px-5 py-2 disabled:opacity-40" }, busy ? 'Saving…' : !canApprove ? 'Submit for approval' : replace ? 'Change supplier' : 'Add supplier'),
       RC('button', { onClick: onClose, disabled: busy, className: "disp px-4 py-2 border border-line bg-white" }, 'Cancel')));
 }
 /* EDIT WEIGHT (v24): change a SKU's weight without deleting and re-adding it */
@@ -1980,10 +1985,22 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
   const [replacing, setReplacing] = useState(null);
   const removeSupplier = async c => {
     const name = c.supplier_name || c.supplier_code;
-    if (!window.confirm('Remove ' + name + ' from ' + sku.sku_code + '? Its cost stops counting. The history is kept and you can add it back.' + (sorted.length < 2 ? '\n\nThis is the only supplier, so the SKU will have no cost.' : ''))) return;
+    const ask = profile.can_approve ? 'Its cost stops counting.' : 'This goes to an approver; the cost counts until they accept.';
+    if (!window.confirm('Remove ' + name + ' from ' + sku.sku_code + '? ' + ask + ' The history is kept and it can be added back.' + (sorted.length < 2 ? '\n\nThis is the only supplier, so the SKU will have no cost.' : ''))) return;
     try {
       await checkNoPending(c.id);
-      await switchOffSupplier(c.id);
+      const ok = r => { if (r.error) throw r.error; return r.data; };
+      const lines = profile.can_approve ? [] : ok(await sb.from('recipe_line_items').select('id,component_id,unit_cost,fx_rate_to_eur,is_included').eq('config_id', c.id));
+      const line = lines.find(x => x.is_included);
+      if (line) {
+        const uid = (await sb.auth.getUser()).data.user?.id;
+        ok(await sb.from('cost_history').insert({
+          line_item_id: line.id, config_id: c.id, component_id: line.component_id, old_cost: line.unit_cost, new_cost: line.unit_cost,
+          fx_rate_to_eur: line.fx_rate_to_eur, change_reason: 'Remove supplier ' + name, changed_by: uid, changed_by_name: profile.full_name,
+          status: 'pending', requested_action: 'include', replaces_config_id: c.id
+        }));
+        window.alert('Sent for approval. The supplier stays until an approver accepts.');
+      } else await switchOffSupplier(c.id);
       onSaved && onSaved();
     } catch (e) { alert('Could not remove the supplier: ' + (e.message || 'unknown error')); }
   };
@@ -1994,7 +2011,7 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
         RC('div', { className: "text-[11px] text-metal/70 num flex gap-3 items-center" }, sku?.sku_code,
-          profile.role === 'coo' && RC('button', {
+          profile.can_approve && RC('button', {
             onClick: async () => {
               const typed = window.prompt('New SKU code for ' + sku.sku_code, sku.sku_code);
               if (typed === null) return;
@@ -2053,7 +2070,7 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
     !sorted.length && RC('div', { className: "text-metal" }, "No supplier config for this product yet."),
     RC('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 20, alignItems: 'start', maxWidth: sorted.length < 2 ? 640 : sorted.length * 640 } },
       sorted.map(c => RC('div', { key: c.id, className: "min-w-0" },
-        profile.can_approve && RC('div', { className: "flex justify-end gap-4 mb-1" },
+        profile.role !== 'viewer' && RC('div', { className: "flex justify-end gap-4 mb-1" },
           RC('button', { onClick: () => { setAddingFor(null); setReplacing(c); }, className: "disp text-xs text-slateblue hover:text-ink" }, 'Change supplier'),
           RC('button', { onClick: () => removeSupplier(c), className: "disp text-xs text-error" }, 'Remove supplier')),
         RC(Editor, { sku, config: c, profile, onSaved })))));
