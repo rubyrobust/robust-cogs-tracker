@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v30 · suppliers for all</div>
+<div id="verbadge">v31 · code pickers</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1940,6 +1940,71 @@ function AddSupplier({ sku, configs, profile, onSaved, onClose, replace }) {
       RC('button', { onClick: save, disabled: busy, className: "bg-ink text-bone disp font-semibold px-5 py-2 disabled:opacity-40" }, busy ? 'Saving…' : !canApprove ? 'Submit for approval' : replace ? 'Change supplier' : 'Add supplier'),
       RC('button', { onClick: onClose, disabled: busy, className: "disp px-4 py-2 border border-line bg-white" }, 'Cancel')));
 }
+/* EDIT SKU CODE (v31): same family / colour / size pickers as New Product */
+function SkuCode({ sku, profile, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  return RC('div', null,
+    RC('div', { className: "text-[11px] text-metal/70 num flex gap-3 items-center" }, sku.sku_code,
+      profile.can_approve && !editing && RC('button', { onClick: () => setEditing(true), className: "disp text-xs text-slateblue hover:text-ink" }, 'Edit code')),
+    editing && RC(SkuCodeForm, { sku, onSaved, onClose: () => setEditing(false) }));
+}
+function SkuCodeForm({ sku, onSaved, onClose }) {
+  const [parts] = useSkuParts();
+  const current = String(sku.sku_code || '');
+  const [brand, setBrand] = useState(/^RG-/i.test(current) ? 'RG' : 'CG');
+  const [pick, setPick] = useState({ family: '', colour: '', size: '', variant: '' });
+  const [manual, setManual] = useState(false);
+  const [typed, setTyped] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const opts = kind => (parts || []).filter(x => x.active && x.brand === brand && x.kind === kind);
+  // Fill the pickers from the current code. If it does not fit the list, start in "type it" mode.
+  useEffect(() => {
+    if (!parts) return;
+    const bits = current.toUpperCase().split('-');
+    const next = { family: '', colour: '', size: '', variant: '' };
+    let rank = 0, fits = bits[0] === brand && bits.length > 1;
+    bits.slice(1).forEach((c, i) => {
+      const at = SKU_KINDS.findIndex(([k], n) => (i === 0 ? n === 0 : n > rank) && opts(k).some(o => o.code === c));
+      if (at < 0) { fits = false; return; }
+      next[SKU_KINDS[at][0]] = c; rank = at;
+    });
+    setPick(next);
+    if (!fits) setManual(true);
+  }, [parts]);
+  const code = manual ? typed.trim().toUpperCase() : [brand].concat(SKU_KINDS.map(([k]) => pick[k])).filter(Boolean).join('-');
+  const ready = !!parts && (manual ? /^(CG|RG)-[A-Z0-9-]{2,}$/.test(code) : !!pick.family) && code !== current;
+  const save = async () => {
+    if (!window.confirm('Change ' + current + ' to ' + code + '?\n\nAlso use the new code in the freight sheet and anywhere else that uses the old one.')) return;
+    setBusy(true); setErr('');
+    try {
+      const { error } = await sb.rpc('rename_sku', { p_sku_id: sku.id, p_new_code: code });
+      if (error) throw error;
+      onSaved && onSaved();
+      onClose();
+    } catch (e) { setErr('Could not change the code: ' + (e.message || 'unknown error')); setBusy(false); }
+  };
+  const box = "border border-line bg-white px-2 py-1.5 text-sm w-full";
+  const link = "disp text-xs text-slateblue hover:text-ink";
+  const select = (kind, label) => RC('label', { key: kind, className: "block min-w-0" },
+    RC('span', { className: "block disp text-xs text-metal mb-1" }, label),
+    RC('select', {
+      value: pick[kind], 'aria-label': label,
+      onChange: e => setPick({ ...pick, [kind]: e.target.value }), className: box
+    },
+      RC('option', { value: '' }, kind === 'family' ? 'Family…' : '(no ' + label.toLowerCase() + ')'),
+      opts(kind).map(o => RC('option', { key: o.id, value: o.code }, o.code + ' — ' + o.label))));
+  return RC('div', { className: "border border-ink bg-imgbg p-3 mt-2", style: { maxWidth: 560 } },
+    !parts ? RC('div', { className: "text-sm text-metal" }, 'Loading the code list…')
+      : manual ? RC('input', { value: typed, onChange: e => setTyped(e.target.value), 'aria-label': 'SKU code', className: box + " num" })
+      : RC('div', { className: "grid grid-cols-2 gap-2" }, SKU_KINDS.map(([k, label]) => select(k, label))),
+    RC('div', { className: "text-sm mt-3" }, 'New code: ', RC('b', { className: "num" }, code)),
+    err && RC('div', { className: "text-error text-sm mt-2" }, err),
+    RC('div', { className: "flex gap-3 items-center mt-3 flex-wrap" },
+      RC('button', { onClick: save, disabled: busy || !ready, className: "bg-ink text-bone disp font-semibold text-sm px-4 py-1.5 disabled:opacity-40" }, busy ? 'Saving…' : 'Save code'),
+      RC('button', { onClick: onClose, disabled: busy, className: link }, 'Cancel'),
+      parts && RC('button', { onClick: () => { if (!manual) setTyped(code); setManual(!manual); }, disabled: busy, className: link }, manual ? 'Use the pickers' : 'Type it myself')));
+}
 /* EDIT WEIGHT (v24): change a SKU's weight without deleting and re-adding it */
 function SkuWeight({ sku, profile, onSaved }) {
   const [editing, setEditing] = useState(false);
@@ -2010,24 +2075,7 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
-        RC('div', { className: "text-[11px] text-metal/70 num flex gap-3 items-center" }, sku?.sku_code,
-          profile.can_approve && RC('button', {
-            onClick: async () => {
-              const typed = window.prompt('New SKU code for ' + sku.sku_code, sku.sku_code);
-              if (typed === null) return;
-              const cg = /^CG-/i.test(sku.sku_code);
-              const code = cg ? typed.trim().toUpperCase() : typed.trim();
-              if (!code || code === sku.sku_code) return;
-              if (cg) { const chk = checkSkuCode(code); if (!chk.ok) { alert(chk.message); return; } }
-              if (!window.confirm('Change ' + sku.sku_code + ' to ' + code + '?\n\nAlso use the new code in the freight sheet and anywhere else that uses the old one.')) return;
-              try {
-                const { error } = await sb.rpc('rename_sku', { p_sku_id: sku.id, p_new_code: code });
-                if (error) throw error;
-                onSaved && onSaved();
-              } catch (e) { alert('Could not change the code: ' + (e.message || 'unknown error')); }
-            },
-            className: "disp text-xs text-slateblue hover:text-ink"
-          }, 'Edit code')),
+        RC(SkuCode, { key: 'code' + sku.id, sku, profile, onSaved }),
         RC(SkuWeight, { key: sku.id, sku, profile, onSaved })),
       RC('div', { className: "flex gap-2 flex-wrap justify-end" }, profile.role !== 'viewer' && RC('button', {
         onClick: () => { setReplacing(null); setAddingFor(sku.id); },
