@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v24 · edit weight</div>
+<div id="verbadge">v25 · invoices</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1084,7 +1084,10 @@ function Tracker({
   }, "Dashboard"), RC(TopTab, {
     active: view === 'pos',
     onClick: () => setView('pos')
-  }, "Purchase orders"), /*#__PURE__*/React.createElement(TopTab, {
+  }, "Purchase orders"), RC(TopTab, {
+    active: view === 'invoices',
+    onClick: () => setView('invoices')
+  }, "Invoices"), /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'costs',
     onClick: () => setView('costs')
   }, "Unit costs"), /*#__PURE__*/React.createElement(TopTab, {
@@ -1170,6 +1173,8 @@ function Tracker({
     configsBySku: configsBySku,
     cogsByConfig: cogsByConfig,
     storeName: (stores.find(s => s.id === storeId) || {}).name
+  }), view === 'invoices' && RC(SupplierInvoices, {
+    profile: profile
   }), view === 'pos' && RC(PurchaseOrders, {
     profile: profile, session: session, stores: stores, suppliers: suppliers
   }), view === 'landed' && /*#__PURE__*/React.createElement(LandedMargin, null), view === 'simulator' && /*#__PURE__*/React.createElement(MarginSimulator, null), view === 'discontinued' && RC(DiscontinuedSkus, {
@@ -5368,8 +5373,10 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [list, refs] = await Promise.all([fetchAllRows('po_summary', '*'), poLoadRefs()]);
-      setRows(list);
+      const [list, refs, inv] = await Promise.all([fetchAllRows('po_summary', '*'), poLoadRefs(), fetchAllRows('po_invoice_match', 'po_id,invoiced_usd,variance_usd,match_status').catch(() => [])]);
+      const im = {};
+      inv.forEach(x => { im[x.po_id] = x; });
+      setRows(list.map(r => ({ ...r, inv: im[r.id] || null })));
       setRef(refs);
       setErr('');
     } catch (e) {
@@ -5384,6 +5391,7 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
     if (statusF === 'open') list = list.filter(r => PO_OPEN.includes(r.status));
     else if (statusF === 'waiting') list = list.filter(r => r.status === 'draft' && r.submitted_at);
     else if (statusF === 'pay') list = list.filter(r => r.payment_status === 'deposit_due' || r.payment_status === 'balance_due');
+    else if (statusF === 'invdiff') list = list.filter(r => r.inv && r.inv.match_status === 'differs' && r.status !== 'cancelled');
     else if (statusF) list = list.filter(r => r.status === statusF);
     if (brandF) list = list.filter(r => r.brand === brandF);
     if (supF) list = list.filter(r => r.supplier_id === supF);
@@ -5431,7 +5439,7 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
       RC(PoTile, { label: "Deposits due", value: depDue.length, sub: depDue.length ? poMoney(depDue.reduce((s, r) => s + (Number(r.deposit_due_amount) || 0), 0)) : null, tone: depDue.length ? 'warn' : null }),
       RC(PoTile, { label: "Shipped, balance not paid", value: balDueShipped.length, sub: balDueShipped.length ? poMoney(balDueShipped.reduce((s, r) => s + (Number(balOf(r)) || 0), 0)) : null, tone: balDueShipped.length ? 'error' : null })),
     RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
-      pill('open', 'Open', open.length), pill('waiting', 'Waiting for approval', waiting.length), pill('draft', 'Drafts'), pill('pay', 'Payments due'),
+      pill('open', 'Open', open.length), pill('waiting', 'Waiting for approval', waiting.length), pill('draft', 'Drafts'), pill('pay', 'Payments due'), pill('invdiff', 'Invoice ≠ PO', rows.filter(r => r.inv && r.inv.match_status === 'differs' && r.status !== 'cancelled').length),
       pill('received', 'Received'), pill('closed', 'Closed'), pill('cancelled', 'Cancelled'), pill('', 'All', rows.length),
       RC('select', { value: brandF, onChange: e => setBrandF(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm ml-2" },
         RC('option', { value: '' }, "Both brands"), RC('option', { value: 'CG' }, "Concept Global"), RC('option', { value: 'RG' }, "Robust Goods")),
@@ -5460,6 +5468,8 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
           Number(r.price_flags) > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, r.price_flags + ' price'),
           Number(r.no_agreed_price) > 0 && r.status !== 'cancelled' && RC(Badge, { tone: 'warn', className: "mr-1" }, r.no_agreed_price + ' no agreed'),
           Number(r.line_count) === 0 && RC(Badge, { tone: 'warn' }, 'no lines'),
+          r.inv && r.inv.match_status === 'differs' && r.status !== 'cancelled' && RC(Badge, { tone: 'error', className: "ml-1" }, 'invoice ' + (Number(r.inv.variance_usd) > 0 ? '+' : '−') + poMoney(Math.abs(Number(r.inv.variance_usd)))),
+          r.inv && r.inv.match_status === 'matches' && RC(Badge, { tone: 'success', className: "ml-1" }, 'invoice ✓'),
           r.replaced_by && RC(Badge, { className: "ml-1" }, '→ ' + r.replaced_by)))))));
 }
 
@@ -5787,6 +5797,8 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
   const [allPos, setAllPos] = useState([]);
   const [newLine, setNewLine] = useState({ sku: '', desc: '', qty: '', cost: '' });
   const [newCharge, setNewCharge] = useState({ desc: '', cat: 'Packaging', amount: '' });
+  const [invoices, setInvoices] = useState([]);
+  const [payments, setPayments] = useState([]);
   const load = useCallback(async () => {
     try {
       const { data: p } = await withRetry(() => sb.from('po_summary').select('*').eq('id', id).single());
@@ -5802,6 +5814,12 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
       const byId = {};
       (everything || []).forEach(x => { byId[x.id] = x; });
       setAllPos(everything || []);
+      try {
+        const { data: iv } = await sb.from('invoice_summary').select('*').eq('po_id', id).order('invoice_date');
+        setInvoices(iv || []);
+        const ids = (iv || []).map(x => x.id);
+        if (ids.length) { const { data: pm } = await sb.from('supplier_payments').select('*').in('invoice_id', ids).order('paid_on'); setPayments(pm || []); } else setPayments([]);
+      } catch (e) { setInvoices([]); setPayments([]); }
       setPo(p);
       setLines(ls || []);
       setSiblings(sib || []);
@@ -6021,8 +6039,8 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
     RC('div', { className: "bg-white border border-line p-4 grid grid-cols-5 gap-4 mb-4 items-end" },
       RC(PoField, { label: "Supplier ref" }, RC('input', { disabled: locked, value: edit.supplier_ref, onChange: e => setEdit({ ...edit, supplier_ref: e.target.value }), className: poInput })),
       RC(PoField, { label: "Expected ready", hint: ['draft', 'approved', 'sent'].includes(po.status) ? 'Needed before In production' : null }, RC('input', { disabled: locked, type: 'date', value: edit.expected_ready_date, onChange: e => setEdit({ ...edit, expected_ready_date: e.target.value }), className: poInput })),
-      RC(PoField, { label: "Deposit paid on" }, RC('input', { disabled: locked || isDraft, type: 'date', value: edit.deposit_paid_on, onChange: e => setEdit({ ...edit, deposit_paid_on: e.target.value }), className: poInput })),
-      RC(PoField, { label: "Balance paid on" }, RC('input', { disabled: locked || isDraft, type: 'date', value: edit.balance_paid_on, onChange: e => setEdit({ ...edit, balance_paid_on: e.target.value }), className: poInput })),
+      RC(PoField, { label: "Deposit paid on", hint: invoices.length ? 'From the invoice payments' : null }, RC('input', { disabled: locked || isDraft || invoices.length > 0, type: 'date', value: edit.deposit_paid_on, onChange: e => setEdit({ ...edit, deposit_paid_on: e.target.value }), className: poInput })),
+      RC(PoField, { label: "Balance paid on", hint: invoices.length ? 'From the invoice payments' : null }, RC('input', { disabled: locked || isDraft || invoices.length > 0, type: 'date', value: edit.balance_paid_on, onChange: e => setEdit({ ...edit, balance_paid_on: e.target.value }), className: poInput })),
       !locked && RC('button', { onClick: saveDetails, disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, "Save details"),
       RC('div', { className: "col-span-5" }, RC(PoField, { label: "Notes" }, RC('textarea', { disabled: locked, rows: 2, value: edit.notes, onChange: e => setEdit({ ...edit, notes: e.target.value }), className: poInput }))),
       isDraft && RC('div', { className: "col-span-5 flex items-end gap-2" },
@@ -6030,6 +6048,35 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
           RC('select', { value: linkPick, onChange: e => setLinkPick(e.target.value), className: poInput + " w-72" },
             RC('option', { value: '' }, 'Choose…'), linkOptions.map(x => RC('option', { key: x.id, value: x.id }, x.po_number + ' (' + (PO_STATUS_LABEL[x.status] || x.status).toLowerCase() + ')')))),
         RC('button', { onClick: addLink, disabled: busy || !linkPick, className: "disp text-xs border border-line bg-white px-3 py-2 hover:bg-imgbg disabled:opacity-40" }, 'Link'))),
+    !isDraft && (() => {
+      const invTotal = invoices.reduce((a, x) => a + Number(x.amount_usd), 0);
+      const paidTotal = invoices.reduce((a, x) => a + Number(x.paid_usd), 0);
+      const variance = Math.round((invTotal - total) * 100) / 100;
+      const payTone = { paid: 'success', part_paid: 'warn', unpaid: 'muted', overdue: 'error' };
+      const payLabel = { paid: 'Paid', part_paid: 'Part paid', unpaid: 'Unpaid', overdue: 'Overdue' };
+      return RC('div', { className: "mb-6" },
+        RC('div', { className: "flex items-center justify-between mb-2" },
+          RC('div', { className: "disp text-sm font-semibold" }, "Supplier invoices & payments"),
+          RC('div', { className: "text-xs text-metal" }, "Add or edit invoices and payments in the Invoices tab")),
+        invoices.length === 0 ? RC('div', { className: "bg-white border border-dashed border-line px-4 py-3 text-sm text-metal" }, "No supplier invoice linked to this PO yet.")
+        : RC('div', { className: "bg-white border border-line" },
+          RC('div', { className: "px-4 py-2 text-sm flex flex-wrap gap-6 border-b border-line " + (Math.abs(variance) > 0.5 ? 'bg-error/10' : 'bg-success/10') },
+            RC('span', null, 'Invoiced ', RC('b', { className: "num" }, poMoney2(invTotal))),
+            RC('span', null, 'PO value ', RC('b', { className: "num" }, poMoney2(total))),
+            RC('span', { className: Math.abs(variance) > 0.5 ? 'text-error font-semibold' : 'text-success' }, Math.abs(variance) > 0.5 ? 'Difference ' + (variance > 0 ? '+' : '−') + poMoney2(Math.abs(variance)) + (lines.length === 0 ? ' (PO has no lines)' : '') : 'Matches the PO'),
+            RC('span', null, 'Paid ', RC('b', { className: "num" }, poMoney2(paidTotal))),
+            RC('span', null, 'Still owed ', RC('b', { className: "num" }, poMoney2(invTotal - paidTotal)))),
+          invoices.map(x => RC('div', { key: x.id, className: "px-4 py-2 border-t border-line first:border-t-0 text-sm" },
+            RC('div', { className: "flex flex-wrap items-center gap-3" },
+              RC('span', { className: "disp font-semibold" }, x.invoice_ref),
+              RC('span', { className: "text-metal" }, x.supplier_name + (x.entity ? ' · ' + x.entity : '')),
+              RC('span', { className: "text-metal" }, 'invoiced ' + poDate(x.invoice_date) + (x.due_date ? ' · due ' + poDate(x.due_date) : '')),
+              RC('span', { className: "num ml-auto" }, poMoney2(x.amount_usd)),
+              RC(Badge, { tone: payTone[x.pay_status] }, payLabel[x.pay_status] || x.pay_status)),
+            payments.filter(p => p.invoice_id === x.id).map(p => RC('div', { key: p.id, className: "text-xs text-metal ml-4 mt-0.5" },
+              'Paid ' + poMoney2(p.amount_usd) + ' on ' + poDate(p.paid_on) + (p.reference ? ' · ' + p.reference : ''))),
+            x.remarks && RC('div', { className: "text-xs text-metal ml-4 mt-0.5" }, x.remarks)))));
+    })(),
     RC('div', { className: "flex items-center justify-between mb-2" },
       RC('div', { className: "disp text-sm font-semibold" }, "Lines" + (isDraft ? '' : isCancelled ? ' (cancelled)' : ' (locked after approval)')),
       receiving && RC('button', { onClick: receiveAll, disabled: busy, className: "disp text-xs border border-line bg-white px-3 py-1 hover:bg-imgbg" }, "Mark all received in full")),
@@ -6095,6 +6142,184 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
       log.map(r => RC('div', { key: r.id, className: "px-3 py-2 border-t border-line first:border-t-0 flex justify-between gap-4" },
         RC('span', null, describe(r)),
         RC('span', { className: "text-metal whitespace-nowrap" }, who(r) + ' · ' + new Date(r.changed_at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))))));
+}
+
+/* ============================================================
+   SUPPLIER INVOICES (ERP v4)
+   Supplier invoices (inventory, freight, fulfilment) and their
+   payments. Inventory invoices link to a PO; the PO's deposit and
+   balance paid dates then follow the payments automatically.
+   ============================================================ */
+const INV_CLASS = { inventory: 'Inventory', freight: 'Freight', fulfilment: 'Fulfilment', other: 'Other' };
+const INV_PAY = { paid: 'Paid', part_paid: 'Part paid', unpaid: 'Unpaid', overdue: 'Overdue' };
+const INV_TONE = { paid: 'success', part_paid: 'warn', unpaid: 'muted', overdue: 'error' };
+const INV_ENTITIES = ['Robust Goods OY', 'Robust Goods LLC'];
+
+function SupplierInvoices({ profile }) {
+  const canApprove = !!profile.can_approve;
+  const [rows, setRows] = useState([]);
+  const [pos, setPos] = useState([]);
+  const [suppliers, setSuppliers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [open, setOpen] = useState(null); // invoice id | 'new'
+  const [statusF, setStatusF] = useState('open');
+  const [classF, setClassF] = useState('');
+  const [entF, setEntF] = useState('');
+  const [q, setQ] = useState('');
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [inv, p, s] = await Promise.all([
+        fetchAllRows('invoice_summary', '*'),
+        fetchAllRows('purchase_orders', 'id,po_number,status,supplier_id,order_no'),
+        withRetry(() => sb.from('suppliers').select('id,name,short_code').order('name'))
+      ]);
+      setRows(inv);
+      setPos(p.filter(x => x.status !== 'cancelled').sort((a, b) => (b.order_no || 0) - (a.order_no || 0)));
+      setSuppliers(s.data || []);
+      setErr('');
+    } catch (e) { setErr('Could not load invoices: ' + poErr(e)); }
+    setLoading(false);
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  const shown = useMemo(() => {
+    let l = rows;
+    if (statusF === 'open') l = l.filter(r => r.pay_status !== 'paid');
+    else if (statusF) l = l.filter(r => r.pay_status === statusF);
+    if (classF) l = l.filter(r => r.classification === classF);
+    if (entF) l = l.filter(r => r.entity === entF);
+    if (q.trim()) { const s = q.trim().toLowerCase(); l = l.filter(r => [r.invoice_ref, r.supplier_name, r.description, r.po_number, r.shipment_ref].some(v => (v || '').toLowerCase().includes(s))); }
+    return [...l].sort((a, b) => String(b.invoice_date || '').localeCompare(String(a.invoice_date || '')));
+  }, [rows, statusF, classF, entF, q]);
+  if (open) return RC(InvoiceEditor, { id: open === 'new' ? null : open, profile, pos, suppliers, names: [...new Set(rows.map(r => r.supplier_name))].sort(), onClose: () => { setOpen(null); load(); } });
+  const openRows = rows.filter(r => r.pay_status !== 'paid');
+  const overdue = rows.filter(r => r.pay_status === 'overdue');
+  const soon = openRows.filter(r => r.due_date && r.pay_status !== 'overdue' && (new Date(r.due_date) - new Date()) / 864e5 <= 14);
+  const sum = l => l.reduce((a, r) => a + Number(r.outstanding_usd || 0), 0);
+  const pill = (id, label, n) => RC('button', { key: id, onClick: () => setStatusF(id), className: "disp text-xs px-3 py-1.5 border " + (statusF === id ? 'bg-ink text-bone border-ink' : 'bg-white border-line hover:bg-imgbg') }, label, n != null ? ' (' + n + ')' : '');
+  return RC('div', { className: "flex-1 overflow-auto p-6" },
+    RC('div', { className: "flex items-end justify-between mb-4" },
+      RC('div', null,
+        RC('h1', { className: "disp text-2xl font-bold" }, "Supplier invoices"),
+        RC('div', { className: "text-sm text-metal" }, "Inventory, freight and fulfilment invoices, and what is still owed. Inventory invoices link to their PO.")),
+      RC('button', { onClick: () => setOpen('new'), className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy" }, "+ Add invoice")),
+    err && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-4" }, err),
+    RC('div', { className: "grid grid-cols-4 gap-3 mb-5" },
+      RC(PoTile, { label: "Still owed", value: poMoney(sum(openRows)), sub: openRows.length + ' invoices' }),
+      RC(PoTile, { label: "Overdue", value: poMoney(sum(overdue)), sub: overdue.length + ' invoices', tone: overdue.length ? 'error' : null }),
+      RC(PoTile, { label: "Due in the next 14 days", value: poMoney(sum(soon)), sub: soon.length + ' invoices', tone: soon.length ? 'warn' : null }),
+      RC(PoTile, { label: "Inventory invoices without a PO", value: rows.filter(r => r.classification === 'inventory' && !r.po_id && r.pay_status !== 'paid').length, sub: 'open ones only' })),
+    RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
+      pill('open', 'Still owed', openRows.length), pill('overdue', 'Overdue', overdue.length), pill('paid', 'Paid'), pill('', 'All', rows.length),
+      RC('select', { value: classF, onChange: e => setClassF(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm ml-2" }, RC('option', { value: '' }, 'All types'), Object.keys(INV_CLASS).map(k => RC('option', { key: k, value: k }, INV_CLASS[k]))),
+      RC('select', { value: entF, onChange: e => setEntF(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm" }, RC('option', { value: '' }, 'Both companies'), INV_ENTITIES.map(k => RC('option', { key: k, value: k }, k))),
+      RC('input', { value: q, onChange: e => setQ(e.target.value), placeholder: "Search invoice, supplier, PO, shipment", className: "border border-line bg-white px-3 py-1.5 text-sm w-72" })),
+    loading ? RC('div', { className: "text-metal disp py-8 text-center" }, "Loading invoices…")
+      : shown.length === 0 ? RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal" }, "No invoices match these filters.")
+      : RC('table', { className: "w-full text-sm border border-line bg-white" },
+        RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" }, RC('tr', null,
+          ['Invoice', 'Supplier', 'Type', 'Company', 'PO', 'Invoiced', 'Due', 'Amount', 'Paid', 'Still owed', ''].map((h, i) => RC('th', { key: i, className: "px-3 py-2 " + (i >= 7 && i <= 9 ? 'text-right' : 'text-left') }, h)))),
+        RC('tbody', null, shown.map(r => RC('tr', { key: r.id, onClick: () => setOpen(r.id), className: "border-t border-line cursor-pointer hover:bg-imgbg" },
+          RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, r.invoice_ref),
+          RC('td', { className: "px-3 py-2" }, r.supplier_name),
+          RC('td', { className: "px-3 py-2" }, INV_CLASS[r.classification]),
+          RC('td', { className: "px-3 py-2 text-xs" }, (r.entity || '—').replace('Robust Goods ', '')),
+          RC('td', { className: "px-3 py-2 whitespace-nowrap" }, r.po_number || (r.classification === 'inventory' ? RC('span', { className: "text-warn" }, 'not linked') : '—')),
+          RC('td', { className: "px-3 py-2 whitespace-nowrap" }, poDate(r.invoice_date)),
+          RC('td', { className: "px-3 py-2 whitespace-nowrap" + (r.pay_status === 'overdue' ? ' text-error font-semibold' : '') }, poDate(r.due_date)),
+          RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(r.amount_usd)),
+          RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(r.paid_usd)),
+          RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(r.outstanding_usd)),
+          RC('td', { className: "px-3 py-2 text-right" }, RC(Badge, { tone: INV_TONE[r.pay_status] }, INV_PAY[r.pay_status])))))));
+}
+
+function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }) {
+  const canApprove = !!profile.can_approve;
+  const blank = { invoice_ref: '', supplier_name: '', classification: 'inventory', entity: '', location: '', description: '', invoice_date: poToday(), due_date: '', amount_usd: '', po_id: presetPo || '', shipment_ref: '', remarks: '' };
+  const [f, setF] = useState(blank);
+  const [inv, setInv] = useState(null);
+  const [pays, setPays] = useState([]);
+  const [np, setNp] = useState({ amount: '', date: poToday(), ref: '' });
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(async () => {
+    if (!id) return;
+    const { data } = await sb.from('invoice_summary').select('*').eq('id', id).single();
+    setInv(data);
+    setF({ invoice_ref: data.invoice_ref || '', supplier_name: data.supplier_name || '', classification: data.classification, entity: data.entity || '', location: data.location || '', description: data.description || '',
+      invoice_date: data.invoice_date || '', due_date: data.due_date || '', amount_usd: data.amount_usd != null ? String(data.amount_usd) : '', po_id: data.po_id || '', shipment_ref: data.shipment_ref || '', remarks: data.remarks || '' });
+    const { data: p } = await sb.from('supplier_payments').select('*').eq('invoice_id', id).order('seq');
+    setPays(p || []);
+  }, [id]);
+  useEffect(() => { load(); }, [load]);
+  const set = (k, v) => setF(x => ({ ...x, [k]: v }));
+  const run = async (fn, ok) => { setBusy(true); setMsg(null); try { await fn(); if (ok) setMsg({ tone: 'success', text: ok }); } catch (e) { setMsg({ tone: 'error', text: poErr(e) }); } setBusy(false); };
+  const save = () => run(async () => {
+    if (!f.invoice_ref.trim() || !f.supplier_name.trim()) throw new Error('Invoice number and supplier are needed.');
+    if (!(num(f.amount_usd) > 0)) throw new Error('Enter the invoice amount in USD.');
+    const sup = suppliers.find(s => s.short_code.toLowerCase() === f.supplier_name.trim().toLowerCase() || s.name.toLowerCase() === f.supplier_name.trim().toLowerCase());
+    const row = { invoice_ref: f.invoice_ref.trim(), supplier_name: f.supplier_name.trim(), supplier_id: sup ? sup.id : null, classification: f.classification, entity: f.entity || null, location: f.location || null,
+      description: f.description || null, invoice_date: f.invoice_date || null, due_date: f.due_date || null, amount_usd: num(f.amount_usd), po_id: f.po_id || null, shipment_ref: f.shipment_ref || null, remarks: f.remarks || null, updated_at: new Date().toISOString() };
+    if (id) { const { error } = await sb.from('supplier_invoices').update(row).eq('id', id); if (error) throw error; await load(); }
+    else { const { error } = await sb.from('supplier_invoices').insert({ ...row, source: 'erp' }); if (error) throw error; onClose(); }
+  }, 'Saved.');
+  const addPay = () => run(async () => {
+    if (!(num(np.amount) > 0) || !np.date) throw new Error('Enter the amount and the date paid.');
+    const seq = Math.max(0, ...pays.map(p => p.seq)) + 1;
+    const { error } = await sb.from('supplier_payments').insert({ invoice_id: id, seq, amount_usd: num(np.amount), paid_on: np.date, reference: np.ref || null });
+    if (error) throw error;
+    setNp({ amount: '', date: poToday(), ref: '' });
+    await load();
+  }, 'Payment added.' + (f.po_id ? ' The PO paid dates update automatically.' : ''));
+  const delPay = p => { if (!window.confirm('Remove the payment of ' + poMoney2(p.amount_usd) + ' on ' + poDate(p.paid_on) + '?')) return; run(async () => { const { error } = await sb.from('supplier_payments').delete().eq('id', p.id); if (error) throw error; await load(); }, 'Payment removed.'); };
+  const delInv = () => { if (!window.confirm('Delete invoice ' + f.invoice_ref + ' and its payments?')) return; run(async () => { const { error } = await sb.from('supplier_invoices').delete().eq('id', id); if (error) throw error; onClose(); }); };
+  const po = pos.find(p => p.id === f.po_id);
+  const field = (label, el, hint) => RC(PoField, { label, hint }, el);
+  return RC('div', { className: "flex-1 overflow-auto p-6" },
+    RC('button', { onClick: onClose, className: "disp text-xs text-metal hover:text-ink mb-1" }, "← Supplier invoices"),
+    RC('div', { className: "flex items-center gap-3 mb-4" },
+      RC('h1', { className: "disp text-2xl font-bold" }, id ? f.invoice_ref || 'Invoice' : 'Add invoice'),
+      inv && RC(Badge, { tone: INV_TONE[inv.pay_status] }, INV_PAY[inv.pay_status])),
+    msg && RC('div', { className: "text-sm px-4 py-2 mb-4 " + (msg.tone === 'error' ? 'bg-error/10 text-error' : 'bg-success/15') }, msg.text),
+    inv && RC('div', { className: "grid grid-cols-3 gap-3 mb-4" },
+      RC(PoTile, { label: "Invoice amount", value: poMoney2(inv.amount_usd) }),
+      RC(PoTile, { label: "Paid", value: poMoney2(inv.paid_usd), sub: inv.payment_count + ' payments' }),
+      RC(PoTile, { label: "Still owed", value: poMoney2(inv.outstanding_usd), tone: inv.pay_status === 'overdue' ? 'error' : null, sub: inv.due_date ? 'Due ' + poDate(inv.due_date) : null })),
+    RC('datalist', { id: 'inv-sup-list' }, [...new Set(suppliers.map(s => s.short_code).concat(names))].map(n => RC('option', { key: n, value: n }))),
+    RC('div', { className: "bg-white border border-line p-4 grid grid-cols-4 gap-4 mb-4" },
+      field('Invoice number', RC('input', { value: f.invoice_ref, onChange: e => set('invoice_ref', e.target.value), className: poInput }), 'For inventory, usually the PO number'),
+      field('Supplier', RC('input', { list: 'inv-sup-list', value: f.supplier_name, onChange: e => set('supplier_name', e.target.value), className: poInput })),
+      field('Type', RC('select', { value: f.classification, onChange: e => set('classification', e.target.value), className: poInput }, Object.keys(INV_CLASS).map(k => RC('option', { key: k, value: k }, INV_CLASS[k])))),
+      field('Company paying', RC('select', { value: f.entity, onChange: e => set('entity', e.target.value), className: poInput }, RC('option', { value: '' }, 'Choose…'), INV_ENTITIES.map(k => RC('option', { key: k, value: k }, k)))),
+      field('Invoice date', RC('input', { type: 'date', value: f.invoice_date, onChange: e => set('invoice_date', e.target.value), className: poInput })),
+      field('Due date', RC('input', { type: 'date', value: f.due_date, onChange: e => set('due_date', e.target.value), className: poInput })),
+      field('Amount (USD)', RC('input', { type: 'number', step: 'any', min: 0, value: f.amount_usd, onChange: e => set('amount_usd', e.target.value), className: poInput + " text-right" })),
+      field('PO', RC('select', { value: f.po_id, onChange: e => set('po_id', e.target.value), className: poInput }, RC('option', { value: '' }, f.classification === 'inventory' ? 'Choose the PO…' : 'No PO'), pos.map(p => RC('option', { key: p.id, value: p.id }, p.po_number)))),
+      RC('div', { className: "col-span-2" }, field('Description', RC('input', { value: f.description, onChange: e => set('description', e.target.value), className: poInput }))),
+      field('Shipment ref', RC('input', { value: f.shipment_ref, onChange: e => set('shipment_ref', e.target.value), className: poInput })),
+      field('Location', RC('input', { value: f.location, onChange: e => set('location', e.target.value), className: poInput })),
+      RC('div', { className: "col-span-4" }, field('Remarks', RC('input', { value: f.remarks, onChange: e => set('remarks', e.target.value), className: poInput }))),
+      RC('div', { className: "col-span-4 flex gap-2" },
+        RC('button', { onClick: save, disabled: busy, className: "disp text-sm font-semibold bg-ink text-bone px-5 py-2 disabled:opacity-40" }, id ? 'Save changes' : 'Add invoice'),
+        RC('button', { onClick: onClose, className: "disp text-sm border border-line bg-white px-4 py-2" }, id ? 'Back' : 'Cancel'),
+        id && canApprove && RC('button', { onClick: delInv, disabled: busy, className: "disp text-sm border border-error text-error bg-white px-4 py-2 ml-auto" }, 'Delete invoice'))),
+    f.classification === 'inventory' && !f.po_id && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-4" }, 'Link this inventory invoice to its PO so we can check it against the PO and agreed prices.'),
+    po && RC('div', { className: "text-sm text-metal mb-4" }, 'Linked to ', RC('b', null, po.po_number), ' (' + (PO_STATUS_LABEL[po.status] || po.status).toLowerCase() + '). Payments here set the PO deposit and balance paid dates.'),
+    id && RC('div', null,
+      RC('div', { className: "disp text-sm font-semibold mb-2" }, "Payments"),
+      RC('table', { className: "w-full text-sm border border-line bg-white" },
+        RC('tbody', null,
+          pays.map(p => RC('tr', { key: p.id, className: "border-t border-line first:border-t-0" },
+            RC('td', { className: "px-3 py-2" }, poDate(p.paid_on)),
+            RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(p.amount_usd)),
+            RC('td', { className: "px-3 py-2 text-metal" }, p.reference || ''),
+            RC('td', { className: "px-2 py-2 w-8" }, RC('button', { onClick: () => delPay(p), className: "text-metal hover:text-error", title: 'Remove payment' }, '✕')))),
+          RC('tr', { className: "border-t border-line bg-imgbg first:border-t-0" },
+            RC('td', { className: "px-3 py-2" }, RC('input', { type: 'date', value: np.date, onChange: e => setNp({ ...np, date: e.target.value }), className: poInput })),
+            RC('td', { className: "px-3 py-2" }, RC('input', { type: 'number', step: 'any', min: 0, value: np.amount, onChange: e => setNp({ ...np, amount: e.target.value }), placeholder: 'USD', className: poInput + " text-right" })),
+            RC('td', { className: "px-3 py-2" }, RC('input', { value: np.ref, onChange: e => setNp({ ...np, ref: e.target.value }), placeholder: 'Reference (e.g. 30% deposit, bank ref)', className: poInput })),
+            RC('td', { className: "px-2 py-2" }, RC('button', { onClick: addPay, disabled: busy, className: "disp text-xs border border-line bg-white px-2 py-1" }, 'Add')))))));
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
