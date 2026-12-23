@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v31 · code pickers</div>
+<div id="verbadge">v32 · PO price from unit costs</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -5394,13 +5394,13 @@ const poErr = e => (e && (e.message || e.details)) || String(e);
 const poIsPlaceholder = code => /^(SKU-TBC|NON-STOCK)$/i.test((code || '').trim());
 const poPrevStep = s => { const i = PO_STEPS.indexOf(s); return i > 0 ? PO_STEPS[i - 1] : null; };
 
-// Price to suggest for a SKU from a supplier: agreed price first, then the last price on a PO
+// Price to suggest for a SKU from a supplier: unit cost (COGs tracker) first, then the last price on a PO
 function poSuggestPrice(ref, skuCode, supplierCode) {
   const code = (skuCode || '').trim();
   if (!code) return null;
   const ag = ref.agreed.filter(a => a.sku_code === code && (!a.supplier_code || a.supplier_code === supplierCode))
     .sort((a, b) => (b.supplier_code ? 1 : 0) - (a.supplier_code ? 1 : 0) || String(b.effective_from).localeCompare(String(a.effective_from)))[0];
-  if (ag) return { price: Number(ag.agreed_cost_usd), source: 'agreed price', agreed: true };
+  if (ag) return { price: Number(ag.agreed_cost_usd), source: 'unit cost', agreed: true };
   const last = ref.lastPrices[code + '|' + supplierCode];
   if (last != null) return { price: Number(last), source: 'last PO', agreed: false };
   return null;
@@ -5419,10 +5419,10 @@ function poLineWarnings(ref, { code, brand, supplierCode, supplierName, cost, ha
     const mine = (ref.supplierSkus[supplierCode] || new Set()).has(c);
     if (!mine) {
       const others = Object.keys(ref.supplierSkus).filter(k => k !== supplierCode && ref.supplierSkus[k].has(c));
-      out.push({ kind: 'supplier', text: others.length ? 'Agreed with ' + others.join(', ') + ', not ' + (supplierName || supplierCode) : 'Not set up for ' + (supplierName || supplierCode) });
+      out.push({ kind: 'supplier', text: others.length ? 'Set up with ' + others.join(', ') + ', not ' + (supplierName || supplierCode) : 'Not set up for ' + (supplierName || supplierCode) });
     }
   }
-  if (ref.skuByCode[c] && !hasAgreed) out.push({ kind: 'price', text: 'No agreed price on file. Confirm the unit cost before approval.' });
+  if (ref.skuByCode[c] && !hasAgreed) out.push({ kind: 'price', text: 'No unit cost for this supplier in the COGs tracker. Confirm the price before approval.' });
   if (cost !== '' && cost != null && Number(cost) === 0) out.push({ kind: 'zero', text: '$0 cost needs a reason' });
   return out;
 }
@@ -5432,7 +5432,7 @@ async function poLoadRefs() {
     withRetry(() => sb.from('suppliers').select('id,name,short_code,deposit_pct,currency,active').order('name')),
     withRetry(() => sb.from('locations').select('*').order('name')),
     fetchAllRows('skus', 'id,sku_code,product_title,variant_title,status'),
-    fetchAllRows('agreed_prices', 'sku_code,supplier_code,agreed_cost_usd,effective_from,effective_to'),
+    fetchAllRows('v_unit_costs_current', 'sku_code,supplier_code,unit_cost'),
     fetchAllRows('po_lines', 'sku_code,unit_cost,po_id,line_type'),
     fetchAllRows('purchase_orders', 'id,supplier_id,order_date'),
     fetchAllRows('sku_supplier_configs', 'sku_id,supplier_id,active')
@@ -5456,8 +5456,9 @@ async function poLoadRefs() {
   skus.forEach(s => { if (s.sku_code) skuByCode[s.sku_code] = s; });
   const codeById = {};
   skus.forEach(s => { codeById[s.id] = s.sku_code; });
-  const current = agreed.filter(a => a.effective_from <= today && (!a.effective_to || a.effective_to >= today));
-  // Which supplier makes which SKU: a unit cost set up for that supplier, or an agreed price with them
+  // Reference prices now come from Unit costs (recipe total per SKU + supplier), not Agreed prices
+  const current = agreed.map(a => ({ sku_code: a.sku_code, supplier_code: a.supplier_code, agreed_cost_usd: a.unit_cost, effective_from: '2000-01-01', effective_to: null }));
+  // Which supplier makes which SKU: a unit cost set up for that supplier
   const supplierSkus = {};
   cfgs.forEach(c => {
     if (c.active === false || !codeById[c.sku_id] || !supCode[c.supplier_id]) return;
@@ -5547,7 +5548,7 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
     RC('div', { className: "flex items-end justify-between mb-4" },
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold" }, "Purchase orders"),
-        RC('div', { className: "text-sm text-metal" }, "Raise, approve and track POs. PO numbers, deposits and agreed prices fill in automatically.")),
+        RC('div', { className: "text-sm text-metal" }, "Raise, approve and track POs. PO numbers, deposits and unit costs fill in automatically.")),
       RC('button', { onClick: () => { setFormInit(null); setMode('new'); }, disabled: !ref, className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy disabled:opacity-40" }, "+ Raise PO")),
     err && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-4" }, err),
     RC('div', { className: "grid grid-cols-4 gap-3 mb-5" },
@@ -5583,7 +5584,7 @@ function PurchaseOrders({ profile, session, stores, suppliers }) {
         RC('td', { className: "px-3 py-2 num text-right whitespace-nowrap" }, payCell(r)),
         RC('td', { className: "px-3 py-2 text-right whitespace-nowrap" },
           Number(r.price_flags) > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, r.price_flags + ' price'),
-          Number(r.no_agreed_price) > 0 && r.status !== 'cancelled' && RC(Badge, { tone: 'warn', className: "mr-1" }, r.no_agreed_price + ' no agreed'),
+          Number(r.no_agreed_price) > 0 && r.status !== 'cancelled' && RC(Badge, { tone: 'warn', className: "mr-1" }, r.no_agreed_price + ' no unit cost'),
           Number(r.line_count) === 0 && RC(Badge, { tone: 'warn' }, 'no lines'),
           r.inv && r.inv.match_status === 'differs' && r.status !== 'cancelled' && RC(Badge, { tone: 'error', className: "ml-1" }, 'invoice ' + (Number(r.inv.variance_usd) > 0 ? '+' : '−') + poMoney(Math.abs(Number(r.inv.variance_usd)))),
           r.inv && r.inv.match_status === 'matches' && RC(Badge, { tone: 'success', className: "ml-1" }, 'invoice ✓'),
@@ -5996,7 +5997,7 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
   const setStatus = nextStatus => {
     if (nextStatus === 'in_production' && !po.expected_ready_date) { setMsg({ tone: 'error', text: 'Add the expected ready date (and Save details) before moving to In production.' }); return; }
     if (nextStatus === 'approved' && !termsSet) { setMsg({ tone: 'error', text: 'Set the payment terms before approving.' }); return; }
-    if (nextStatus === 'approved' && noAgreed.length && !window.confirm('No agreed price on file for ' + noAgreed.map(l => l.sku_code).join(', ') + '.\nHave you confirmed the unit cost?')) return;
+    if (nextStatus === 'approved' && noAgreed.length && !window.confirm('No unit cost in the COGs tracker for ' + noAgreed.map(l => l.sku_code).join(', ') + '.\nHave you confirmed the price?')) return;
     run(() => upd({ status: nextStatus }), 'Status changed to ' + PO_STATUS_LABEL[nextStatus] + '.');
   };
   const undo = () => {
@@ -6205,7 +6206,7 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
           RC('th', { className: "text-left px-3 py-2" }, "Description"),
           RC('th', { className: "text-right px-3 py-2" }, "Qty"),
           RC('th', { className: "text-right px-3 py-2" }, "Unit cost"),
-          RC('th', { className: "text-right px-3 py-2" }, "Agreed"),
+          RC('th', { className: "text-right px-3 py-2" }, "Unit cost"),
           RC('th', { className: "text-right px-3 py-2" }, "Line total"),
           RC('th', { className: "text-right px-3 py-2" }, "Received"),
           RC('th', { className: "w-8" }))),
@@ -6421,7 +6422,7 @@ function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }
         RC('button', { onClick: save, disabled: busy, className: "disp text-sm font-semibold bg-ink text-bone px-5 py-2 disabled:opacity-40" }, id ? 'Save changes' : 'Add invoice'),
         RC('button', { onClick: onClose, className: "disp text-sm border border-line bg-white px-4 py-2" }, id ? 'Back' : 'Cancel'),
         id && canApprove && RC('button', { onClick: delInv, disabled: busy, className: "disp text-sm border border-error text-error bg-white px-4 py-2 ml-auto" }, 'Delete invoice'))),
-    f.classification === 'inventory' && !f.po_id && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-4" }, 'Link this inventory invoice to its PO so we can check it against the PO and agreed prices.'),
+    f.classification === 'inventory' && !f.po_id && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-4" }, 'Link this inventory invoice to its PO so we can check it against the PO and unit costs.'),
     po && RC('div', { className: "text-sm text-metal mb-4" }, 'Linked to ', RC('b', null, po.po_number), ' (' + (PO_STATUS_LABEL[po.status] || po.status).toLowerCase() + '). Payments here set the PO deposit and balance paid dates.'),
     id && RC('div', null,
       RC('div', { className: "disp text-sm font-semibold mb-2" }, "Payments"),
