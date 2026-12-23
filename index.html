@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v22 · discontinued in search</div>
+<div id="verbadge">v23 · add supplier</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1831,7 +1831,87 @@ function Badge({
    ============================================================ */
 const supplierRank = c => /ecom/i.test(c.supplier_code || '') ? 0 : /kobe/i.test(c.supplier_code || '') ? 1 : 2;
 const fmtUpdated = d => d ? new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+/* ADD SUPPLIER (v23): put a second or new supplier, with its unit cost, on a SKU */
+function AddSupplier({ sku, configs, profile, onSaved, onClose }) {
+  const canApprove = !!profile.can_approve;
+  const [suppliers, setSuppliers] = useState([]);
+  const [sel, setSel] = useState('');
+  const [name, setName] = useState('');
+  const [cost, setCost] = useState('');
+  const [fx, setFx] = useState('0.92');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    withRetry(() => sb.from('suppliers').select('id,name,short_code,active').order('name'))
+      .then(r => setSuppliers(r.data || []))
+      .catch(() => setErr('Could not load suppliers. Close and try again.'));
+  }, []);
+  const taken = new Set(configs.map(c => c.supplier_id));
+  const save = async () => {
+    const amount = Number(cost), rate = Number(fx);
+    const newName = name.trim();
+    if (!sel) return setErr('Choose a supplier.');
+    if (sel === 'new' && !newName) return setErr('Type the new supplier name.');
+    if (!(amount > 0)) return setErr('Enter the unit cost in USD.');
+    if (!(rate > 0)) return setErr('Enter the FX rate.');
+    if (!reason.trim()) return setErr('Add a reason, for example the quote or PO it came from.');
+    setBusy(true); setErr('');
+    const ok = r => { if (r.error) throw r.error; return r.data; };
+    try {
+      const uid = (await sb.auth.getUser()).data.user?.id;
+      let supplierId = sel;
+      if (sel === 'new') {
+        const code = newName.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+        if (!code) throw new Error('The supplier name needs some letters or numbers.');
+        const all = ok(await sb.from('suppliers').select('id,name,short_code'));
+        const same = all.find(x => x.short_code === code || x.name.toLowerCase() === newName.toLowerCase());
+        supplierId = same ? same.id : ok(await sb.from('suppliers').insert({ name: newName, short_code: code }).select('id').single()).id;
+      }
+      const comp = ok(await sb.from('components').select('id').eq('name', 'Unit cost (supplier quote)').single());
+      let cfg = ok(await sb.from('sku_supplier_configs').select('id,active').eq('sku_id', sku.id).eq('supplier_id', supplierId).maybeSingle());
+      if (cfg && cfg.active) throw new Error('That supplier is already on this SKU. Change its cost in its own box.');
+      if (cfg && !canApprove) throw new Error('That supplier was switched off for this SKU. Ask an approver to add it back.');
+      let line = null;
+      const wasOff = !!cfg;
+      if (wasOff) line = ok(await sb.from('recipe_line_items').select('id,unit_cost').eq('config_id', cfg.id).eq('component_id', comp.id).maybeSingle());
+      else cfg = ok(await sb.from('sku_supplier_configs').insert({ sku_id: sku.id, supplier_id: supplierId, active: true }).select('id').single());
+      const oldCost = line ? Number(line.unit_cost) : null;
+      if (line) ok(await sb.from('recipe_line_items').update({ unit_cost: amount, fx_rate_to_eur: rate, is_included: true }).eq('id', line.id));
+      else line = ok(await sb.from('recipe_line_items').insert({ config_id: cfg.id, component_id: comp.id, unit_cost: amount, fx_rate_to_eur: rate, is_included: canApprove }).select('id').single());
+      ok(await sb.from('cost_history').insert(Object.assign({
+        line_item_id: line.id, config_id: cfg.id, component_id: comp.id, old_cost: oldCost, new_cost: amount,
+        change_reason: reason.trim(), changed_by: uid, changed_by_name: profile.full_name, fx_rate_to_eur: rate
+      }, canApprove ? { status: 'approved', reviewed_by: uid, reviewed_at: new Date().toISOString() } : { status: 'pending', requested_action: 'add' })));
+      if (wasOff) ok(await sb.from('sku_supplier_configs').update({ active: true }).eq('id', cfg.id));
+      if (!canApprove) window.alert('Sent for approval. The cost counts once an approver accepts it.');
+      onSaved && onSaved();
+      onClose();
+    } catch (e) {
+      setErr('Could not add the supplier: ' + (e.message || 'unknown error'));
+      setBusy(false);
+    }
+  };
+  const box = "w-full border border-line bg-white px-2 py-1.5 text-sm";
+  const field = (label, el) => RC('label', { className: "block" }, RC('span', { className: "block disp text-xs text-metal mb-1" }, label), el);
+  return RC('div', { className: "border border-ink bg-imgbg p-4 mb-5", style: { maxWidth: 640 } },
+    RC('div', { className: "disp font-bold mb-3" }, 'Add a supplier to ' + sku.sku_code),
+    RC('div', { className: "grid gap-3", style: { gridTemplateColumns: '1fr 120px 80px' } },
+      field('Supplier', RC('select', { value: sel, onChange: e => setSel(e.target.value), className: box },
+        RC('option', { value: '' }, 'Choose…'),
+        suppliers.filter(x => x.active !== false && !taken.has(x.id)).map(x => RC('option', { key: x.id, value: x.id }, x.name)),
+        canApprove && RC('option', { value: 'new' }, '+ New supplier…'))),
+      field('Unit cost (USD)', RC('input', { value: cost, onChange: e => setCost(e.target.value), inputMode: 'decimal', placeholder: '0.00', className: box + " num text-right" })),
+      field('FX to EUR', RC('input', { value: fx, onChange: e => setFx(e.target.value), inputMode: 'decimal', className: box + " num text-center" }))),
+    sel === 'new' && RC('div', { className: "mt-3" }, field('New supplier name', RC('input', { value: name, onChange: e => setName(e.target.value), className: box }))),
+    RC('div', { className: "mt-3" }, field('Reason', RC('input', { value: reason, onChange: e => setReason(e.target.value), placeholder: 'e.g. Keepwin quote, Dec 2026', className: box }))),
+    err && RC('div', { className: "text-error text-sm mt-3" }, err),
+    RC('div', { className: "flex gap-3 mt-3" },
+      RC('button', { onClick: save, disabled: busy, className: "bg-ink text-bone disp font-semibold px-5 py-2 disabled:opacity-40" }, busy ? 'Saving…' : canApprove ? 'Add supplier' : 'Submit for approval'),
+      RC('button', { onClick: onClose, disabled: busy, className: "disp px-4 py-2 border border-line bg-white" }, 'Cancel')));
+}
 function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
+  const [addingFor, setAddingFor] = useState(null);
   const sorted = [...configs].sort((a, b) => supplierRank(a) - supplierRank(b) || (a.supplier_code || '').localeCompare(b.supplier_code || ''));
   return RC('div', { className: "p-6" },
     RC('div', { className: "flex justify-between items-start mb-4 gap-4" },
@@ -1839,7 +1919,10 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
         RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code)),
-      RC('div', { className: "flex gap-2" }, RC('button', {
+      RC('div', { className: "flex gap-2 flex-wrap justify-end" }, profile.role !== 'viewer' && RC('button', {
+        onClick: () => setAddingFor(sku.id),
+        className: "disp text-xs border border-ink bg-ink text-bone px-3 py-2"
+      }, '+ Add supplier'), RC('button', {
         onClick: async () => {
           try { await sb.from('skus').update({ is_pinned: !sku.is_pinned }).eq('id', sku.id); onSaved && onSaved(); }
           catch (e) { alert('Could not update pin: ' + (e.message || '')); }
@@ -1872,6 +1955,7 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
           },
           className: "disp text-xs border border-error text-error px-3 py-2 hover:bg-error/10"
         }, 'Delete SKU'))),
+    addingFor === sku.id && RC(AddSupplier, { key: sku.id, sku, configs, profile, onSaved, onClose: () => setAddingFor(null) }),
     !sorted.length && RC('div', { className: "text-metal" }, "No supplier config for this product yet."),
     RC('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(420px, 1fr))', gap: 20, alignItems: 'start', maxWidth: sorted.length < 2 ? 640 : sorted.length * 640 } },
       sorted.map(c => RC(Editor, { key: c.id, sku, config: c, profile, onSaved }))));
