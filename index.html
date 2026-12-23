@@ -2663,7 +2663,7 @@ function Approvals({
   }, "Approvals"), /*#__PURE__*/React.createElement("p", {
     className: "text-metal text-sm mb-5"
   }, "Pending cost changes across both stores. Approving writes the new cost live."),
-  /*#__PURE__*/React.createElement(ProductRequests, { session: session, onChanged: onChanged }), err && /*#__PURE__*/React.createElement("div", {
+  /*#__PURE__*/React.createElement(ProductRequests, { session: session, onChanged: onChanged }), RC(SkuCodeRules, null), err && /*#__PURE__*/React.createElement("div", {
     className: "text-error text-sm mb-4"
   }, err, " ", /*#__PURE__*/React.createElement("button", {
     className: "underline disp",
@@ -3812,22 +3812,56 @@ function Field({ label, children, hint }) {
     className: "block text-[10px] text-metal mt-1"
   }, hint));
 }
-function NewProductForm({
-  profile,
-  session,
-  stores,
-  existingCodes,
-  suppliers,
-  onDone,
-  onCancel
-}) {
+/* ============================================================
+   SKU CODES (ERP v3)
+   Codes are built from Ernest's list of parts (sku_code_parts):
+   BRAND-FAMILY[-COLOUR][-SIZE][-VARIANT]. People pick parts; only
+   approvers can type a code. A missing part goes in as TBC with a
+   note, and Ernest finishes the code when he approves.
+   ============================================================ */
+const SKU_KINDS = [['family', 'Family'], ['colour', 'Colour'], ['size', 'Size'], ['variant', 'Variant']];
+const SKU_OTHER = '__other';
+const skuBrandOfStore = s => /robust goods/i.test((s && s.name) || '') ? 'RG' : 'CG';
+function useSkuParts() {
+  const [parts, setParts] = useState(null);
+  const load = useCallback(async () => {
+    try {
+      const { data, error } = await withRetry(() => sb.from('sku_code_parts').select('*').order('sort').order('code'));
+      if (error) throw error;
+      setParts(data || []);
+    } catch (e) { setParts([]); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  return [parts, load];
+}
+// Same rules as the database check (sku_code_check)
+function skuCheckLocal(code, parts) {
+  const p = (code || '').split('-');
+  const brand = p[0];
+  if (brand !== 'CG' && brand !== 'RG') return 'The code must start with CG- or RG-';
+  if (p.length < 2 || !p[1]) return 'Pick a product family';
+  const has = (kind, c) => parts.some(x => x.active && x.brand === brand && x.kind === kind && x.code === c);
+  let tbc = false, rank = 0;
+  if (p[1] === 'TBC') tbc = true; else if (!has('family', p[1])) return 'Family ' + p[1] + ' is not in the list';
+  for (let i = 2; i < p.length; i++) {
+    if (p[i] === 'TBC') { tbc = true; continue; }
+    const r = has('colour', p[i]) ? 1 : has('size', p[i]) ? 2 : has('variant', p[i]) ? 3 : 0;
+    if (!r) return p[i] + ' is not in the list of colours, sizes or variants';
+    if (r <= rank) return 'Parts must go in this order: colour, size, variant';
+    rank = r;
+  }
+  return tbc ? 'needs_code' : 'ok';
+}
+
+function NewProductForm({ profile, session, stores, existingCodes, suppliers, onDone, onCancel }) {
   const canApprove = !!profile.can_approve;
-  const [fam, setFam] = useState('SL20');
-  const [col, setCol] = useState('BLK');
-  const [size, setSize] = useState('S');
+  const [parts] = useSkuParts();
+  const [storeId, setStoreId] = useState(stores[0] ? stores[0].id : null);
+  const brand = skuBrandOfStore(stores.find(s => s.id === storeId));
+  const [pick, setPick] = useState({ family: '', colour: '', size: '', variant: '' });
+  const [other, setOther] = useState({ family: '', colour: '', size: '', variant: '' });
   const [manualCode, setManualCode] = useState('');
   const [useManual, setUseManual] = useState(false);
-  const [storeId, setStoreId] = useState(stores[0] ? stores[0].id : null);
   const [productTitle, setProductTitle] = useState('');
   const [variantTitle, setVariantTitle] = useState('');
   const [category, setCategory] = useState('bags');
@@ -3839,42 +3873,42 @@ function NewProductForm({
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
-  const code = useManual ? manualCode.trim().toUpperCase() : buildSkuCode(fam, col, size);
-  const check = checkSkuCode(code, existingCodes);
+  const [touchedTitle, setTouchedTitle] = useState(false);
+  const opts = kind => (parts || []).filter(x => x.active && x.brand === brand && x.kind === kind);
+  useEffect(() => { setPick({ family: '', colour: '', size: '', variant: '' }); setOther({ family: '', colour: '', size: '', variant: '' }); }, [brand]);
+  const builtCode = [brand].concat(SKU_KINDS.map(([k]) => pick[k] === SKU_OTHER ? 'TBC' : pick[k])).filter(Boolean).join('-');
+  const code = useManual ? manualCode.trim().toUpperCase() : builtCode;
+  const missing = SKU_KINDS.filter(([k]) => pick[k] === SKU_OTHER);
+  const codeNote = missing.map(([k, label]) => label + ': ' + (other[k] || '').trim()).join('; ');
+  let check;
+  if (!parts) check = { ok: false, level: 'warn', message: 'Loading the code list…' };
+  else if (useManual) {
+    check = !/^(CG|RG)-[A-Z0-9-]{2,}$/.test(code) ? { ok: false, level: 'error', message: 'Letters, numbers and hyphens only, starting CG- or RG-.' }
+      : existingCodes && existingCodes.has(code) ? { ok: false, level: 'error', message: 'That code already exists.' }
+      : skuCheckLocal(code, parts) === 'ok' ? { ok: true, level: 'ok', message: 'Matches the code list.' }
+      : { ok: true, level: 'warn', message: 'Not built from the code list (' + skuCheckLocal(code, parts) + '). Fine for approvers if intended.' };
+  } else if (!pick.family) check = { ok: false, level: 'error', message: 'Pick a product family.' };
+  else if (missing.length) {
+    const blank = missing.find(([k]) => !(other[k] || '').trim());
+    check = blank ? { ok: false, level: 'error', message: 'Describe the missing ' + blank[1].toLowerCase() + ' so Ernest can add it.' }
+      : canApprove ? { ok: false, level: 'error', message: 'Add the missing part under Approvals › SKU code list first, then pick it here.' }
+      : { ok: true, level: 'warn', message: 'Ernest will finish the code (TBC) when he approves.' };
+  } else if (existingCodes && existingCodes.has(code)) check = { ok: false, level: 'error', message: 'That code already exists. If this replaces the same product, keep the existing SKU.' };
+  else check = { ok: true, level: 'ok', message: 'Built from the code list.' };
 
-  // prefill the product title from the family when it's not manual
+  // Fill in product name and variant from the picked parts (until the person types their own)
   useEffect(() => {
-    if (useManual) return;
-    const f = CG_FAMILIES.find(x => x.code === fam);
-    if (f && !productTitle) setProductTitle(f.label);
-    const cl = CG_COLOURS.find(x => x.code === col);
-    const sz = CG_SIZES.find(x => x.code === size);
-    const colName = cl && cl.code ? cl.label : '';
-    const sizeName = sz && sz.code ? (sz.code === 'XL' ? 'XL' : sz.label) : '';
-    if (colName || sizeName) setVariantTitle([colName, sizeName].filter(Boolean).join(' / '));
-  }, [fam, col, size, useManual]);
+    if (useManual || !parts) return;
+    const lab = k => { const x = opts(k).find(o => o.code === pick[k]); return x ? x.label : ''; };
+    if (!touchedTitle && pick.family && pick.family !== SKU_OTHER) setProductTitle(lab('family'));
+    const v = [lab('colour'), lab('size'), lab('variant')].filter(Boolean).join(' / ');
+    if (v) setVariantTitle(v);
+  }, [pick, useManual, parts]);
+
   const submit = async () => {
-    if (!check.ok) {
-      setMsg({
-        tone: 'error',
-        text: check.message
-      });
-      return;
-    }
-    if (!productTitle.trim()) {
-      setMsg({
-        tone: 'error',
-        text: 'Product name is required.'
-      });
-      return;
-    }
-    if (!reason.trim()) {
-      setMsg({
-        tone: 'error',
-        text: 'Add a short reason so the approver has context.'
-      });
-      return;
-    }
+    if (!check.ok) { setMsg({ tone: 'error', text: check.message }); return; }
+    if (!productTitle.trim()) { setMsg({ tone: 'error', text: 'Product name is required.' }); return; }
+    if (!reason.trim()) { setMsg({ tone: 'error', text: 'Add a short reason so the approver has context.' }); return; }
     setBusy(true);
     setMsg(null);
     try {
@@ -3882,213 +3916,194 @@ function NewProductForm({
       const eur = priceEur === '' ? null : num(priceEur);
       const usd = parity ? eur : priceUsd === '' ? null : num(priceUsd);
       const payload = {
-        request_type: 'new_product',
-        store_id: storeId,
-        sku_code: code,
-        product_title: productTitle.trim(),
-        variant_title: variantTitle.trim() || null,
-        category,
-        weight_grams: weight === '' ? null : num(weight),
-        retail_price: eur,
-        retail_price_usd: usd,
-        supplier_code: supplier,
-        reason: reason.trim(),
-        requested_by: uid,
-        requested_by_name: profile.full_name,
-        status: canApprove ? 'approved' : 'pending',
-        reviewed_by: canApprove ? uid : null,
-        reviewed_at: canApprove ? new Date().toISOString() : null
+        request_type: 'new_product', store_id: storeId, sku_code: code, code_note: codeNote || null,
+        product_title: productTitle.trim(), variant_title: variantTitle.trim() || null, category,
+        weight_grams: weight === '' ? null : num(weight), retail_price: eur, retail_price_usd: usd,
+        supplier_code: supplier, reason: reason.trim(), requested_by: uid, requested_by_name: profile.full_name,
+        status: canApprove ? 'approved' : 'pending', reviewed_by: canApprove ? uid : null, reviewed_at: canApprove ? new Date().toISOString() : null
       };
-      const {
-        data: req,
-        error
-      } = await sb.from('sku_requests').insert(payload).select('id').single();
+      const { data: req, error } = await sb.from('sku_requests').insert(payload).select('id').single();
       if (error) throw error;
       if (canApprove) {
-        const newId = await createSkuFromRequest({
-          ...payload,
-          id: req.id
-        });
-        setMsg({
-          tone: 'success',
-          text: 'Product created: ' + code
-        });
+        await createSkuFromRequest({ ...payload, id: req.id });
+        setMsg({ tone: 'success', text: 'Product created: ' + code });
       } else {
-        setMsg({
-          tone: 'success',
-          text: 'Submitted for approval — an approver will review ' + code + '.'
-        });
+        setMsg({ tone: 'success', text: 'Sent to Ernest for approval: ' + code + '. You will get an email when it is decided.' });
       }
       onDone && onDone();
     } catch (e) {
-      setMsg({
-        tone: 'error',
-        text: 'Could not submit: ' + (e.message || 'unknown error')
-      });
+      setMsg({ tone: 'error', text: 'Could not submit: ' + (e.message || 'unknown error') });
     }
     setBusy(false);
   };
-  return /*#__PURE__*/React.createElement("div", {
-    className: "border border-line bg-white"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "bg-ink text-bone px-4 py-3 flex justify-between items-center"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "disp font-semibold"
-  }, "New product"), /*#__PURE__*/React.createElement("button", {
-    onClick: onCancel,
-    className: "disp text-[10px] border border-bone/40 px-2 py-1"
-  }, "Close")), /*#__PURE__*/React.createElement("div", {
-    className: "px-4 py-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "bg-imgbg border border-line p-3 mb-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex justify-between items-center mb-2"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "text-[10px] disp tracking-widest text-metal"
-  }, "Master SKU code"), /*#__PURE__*/React.createElement("button", {
-    onClick: () => {
-      setUseManual(m => !m);
-      if (!useManual) setManualCode(code);
+
+  const sel = (kind, label, optional) => RC('div', null,
+    RC('select', {
+      value: pick[kind], disabled: !parts, onChange: e => setPick({ ...pick, [kind]: e.target.value }),
+      className: "w-full border border-line bg-white px-2 py-2 text-sm"
     },
-    className: "disp text-[10px] text-slateblue hover:text-ink"
-  }, useManual ? 'Use the builder' : 'Type it myself')), !useManual ? /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-3 gap-2"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: fam,
-    onChange: e => setFam(e.target.value),
-    className: "border border-line bg-white px-2 py-2 text-sm"
-  }, CG_FAMILIES.map(f => /*#__PURE__*/React.createElement("option", {
-    key: f.code,
-    value: f.code
-  }, f.code, " — ", f.label))), /*#__PURE__*/React.createElement("select", {
-    value: col,
-    onChange: e => setCol(e.target.value),
-    className: "border border-line bg-white px-2 py-2 text-sm"
-  }, CG_COLOURS.map(c => /*#__PURE__*/React.createElement("option", {
-    key: c.code,
-    value: c.code
-  }, c.code, " — ", c.label))), /*#__PURE__*/React.createElement("select", {
-    value: size,
-    onChange: e => setSize(e.target.value),
-    className: "border border-line bg-white px-2 py-2 text-sm"
-  }, CG_SIZES.map(s => /*#__PURE__*/React.createElement("option", {
-    key: s.code || 'none',
-    value: s.code
-  }, s.label)))) : /*#__PURE__*/React.createElement("input", {
-    value: manualCode,
-    onChange: e => setManualCode(e.target.value.toUpperCase()),
-    placeholder: "CG-XXXX-COL-S",
-    className: "w-full border border-line bg-white px-3 py-2 num"
-  }), /*#__PURE__*/React.createElement("div", {
-    className: "flex items-baseline justify-between mt-3"
-  }, /*#__PURE__*/React.createElement("span", {
-    className: "num text-lg font-bold"
-  }, code || '—'), /*#__PURE__*/React.createElement("span", {
-    className: "text-xs",
-    style: {
-      color: check.level === 'error' ? '#f73e3c' : check.level === 'warn' ? '#aa7a1a' : '#648953'
+      RC('option', { value: '' }, optional ? '(no ' + label.toLowerCase() + ')' : label + '…'),
+      opts(kind).map(o => RC('option', { key: o.id, value: o.code }, o.code + ' — ' + o.label)),
+      RC('option', { value: SKU_OTHER }, 'Not in the list…')),
+    pick[kind] === SKU_OTHER && RC('input', {
+      value: other[kind], onChange: e => setOther({ ...other, [kind]: e.target.value }),
+      placeholder: 'Describe the new ' + label.toLowerCase(), className: "w-full border border-error bg-white px-2 py-1.5 text-sm mt-1"
+    }));
+
+  return RC('div', { className: "border border-line bg-white" },
+    RC('div', { className: "bg-ink text-bone px-4 py-3 flex justify-between items-center" },
+      RC('span', { className: "disp font-semibold" }, "New product"),
+      RC('button', { onClick: onCancel, className: "disp text-[10px] border border-bone/40 px-2 py-1" }, "Close")),
+    RC('div', { className: "px-4 py-4" },
+      RC(Field, { label: "Store" }, RC('select', { value: storeId || '', onChange: e => setStoreId(e.target.value), className: "w-full border border-line bg-white px-3 py-2" },
+        stores.map(s => RC('option', { key: s.id, value: s.id }, s.name + ' (' + skuBrandOfStore(s) + ')')))),
+      RC('div', { className: "bg-imgbg border border-line p-3 mb-4" },
+        RC('div', { className: "flex justify-between items-center mb-2" },
+          RC('span', { className: "text-[10px] disp tracking-widest text-metal" }, "Master SKU code (from Ernest's code list)"),
+          canApprove && RC('button', { onClick: () => { setUseManual(m => !m); if (!useManual) setManualCode(code.replace(/-?TBC/g, '')); }, className: "disp text-[10px] text-slateblue hover:text-ink" }, useManual ? 'Use the builder' : 'Type it myself (approvers)')),
+        !useManual ? RC('div', { className: "grid grid-cols-4 gap-2" }, sel('family', 'Family', false), sel('colour', 'Colour', true), sel('size', 'Size', true), sel('variant', 'Variant', true))
+          : RC('input', { value: manualCode, onChange: e => setManualCode(e.target.value.toUpperCase()), placeholder: brand + "-XXXX-COL-S", className: "w-full border border-line bg-white px-3 py-2 num" }),
+        RC('div', { className: "flex items-baseline justify-between mt-3 gap-4" },
+          RC('span', { className: "num text-lg font-bold" }, code && code !== brand ? code : '—'),
+          RC('span', { className: "text-xs text-right", style: { color: check.level === 'error' ? '#f73e3c' : check.level === 'warn' ? '#aa7a1a' : '#648953' } }, check.message)),
+        parts && opts('family').length === 0 && RC('div', { className: "text-xs text-error mt-2" }, 'No ' + brand + ' families in the code list yet. Ask Ernest to add them under Approvals › SKU code list.')),
+      RC('div', { className: "grid grid-cols-2 gap-3" },
+        RC(Field, { label: "Product name" }, RC('input', { value: productTitle, onChange: e => { setTouchedTitle(true); setProductTitle(e.target.value); }, className: "w-full border border-line bg-white px-3 py-2" })),
+        RC(Field, { label: "Variant" }, RC('input', { value: variantTitle, onChange: e => setVariantTitle(e.target.value), placeholder: "e.g. Black / Small", className: "w-full border border-line bg-white px-3 py-2" })),
+        RC(Field, { label: "Category" }, RC('select', { value: category, onChange: e => setCategory(e.target.value), className: "w-full border border-line bg-white px-3 py-2" },
+          ['bags', 'accessories', 'clothing', 'watches', 'watch bands', 'packaging'].map(c => RC('option', { key: c, value: c }, c)))),
+        RC(Field, { label: "Weight (g)", hint: "Used for shipping cost in the simulator." }, RC('input', { value: weight, onChange: e => setWeight(e.target.value), inputMode: "decimal", className: "w-full border border-line bg-white px-3 py-2 num text-right" })),
+        RC(Field, { label: "Supplier" }, RC('select', { value: supplier, onChange: e => setSupplier(e.target.value), className: "w-full border border-line bg-white px-3 py-2" },
+          (suppliers || []).map(s => RC('option', { key: s.short_code, value: s.short_code }, s.short_code)))),
+        RC('div'),
+        RC(Field, { label: "RRP (EUR)" }, RC('input', { value: priceEur, onChange: e => setPriceEur(e.target.value), inputMode: "decimal", placeholder: "0.00", className: "w-full border border-line bg-white px-3 py-2 num text-right" })),
+        RC(Field, { label: parity ? 'RRP (USD) — parity' : 'RRP (USD)' }, RC('input', { value: parity ? priceEur : priceUsd, disabled: parity, onChange: e => setPriceUsd(e.target.value), inputMode: "decimal", placeholder: "0.00", className: "w-full border border-line px-3 py-2 num text-right " + (parity ? 'bg-imgbg text-metal' : 'bg-white') }))),
+      RC('label', { className: "flex items-center gap-2 text-sm mb-3" },
+        RC('input', { type: "checkbox", checked: parity, onChange: e => setParity(e.target.checked), className: "accent-ink" }),
+        RC('span', { className: "text-metal" }, "Same figure in USD and EUR (parity pricing)")),
+      RC(Field, { label: "Reason for the request" }, RC('input', { value: reason, onChange: e => setReason(e.target.value), placeholder: "e.g. new colourway launching October", className: "w-full border border-line bg-white px-3 py-2" })),
+      msg && RC('div', { className: "text-sm mb-3 " + (msg.tone === 'error' ? 'text-error' : 'text-success') }, msg.text),
+      RC('div', { className: "flex items-center gap-3" },
+        RC('button', { onClick: submit, disabled: busy || !check.ok, className: "bg-ink text-bone disp font-semibold px-6 py-2 disabled:opacity-40" }, busy ? 'Saving…' : canApprove ? 'Create product' : 'Send to Ernest'),
+        RC('button', { onClick: onCancel, disabled: busy, className: "disp px-4 py-2 border border-line bg-white" }, "Cancel"),
+        !canApprove && RC('span', { className: "text-metal text-sm ml-auto" }, "Ernest gets an email. Nothing is added until approved."))));
+}
+
+/* Pending product requests, shown to approvers in the Approvals tab. */
+function ProductRequests({ session, onChanged }) {
+  const [rows, setRows] = useState(null);
+  const [codes, setCodes] = useState({});
+  const [existing, setExisting] = useState(new Set());
+  const [busyId, setBusyId] = useState(null);
+  const [parts, loadParts] = useSkuParts();
+  const load = useCallback(async () => {
+    try {
+      const [{ data }, skus] = await Promise.all([
+        withRetry(() => sb.from('sku_requests').select('*').eq('status', 'pending').order('created_at', { ascending: false })),
+        fetchAllRows('skus', 'sku_code')
+      ]);
+      setRows(data || []);
+      setExisting(new Set(skus.map(s => s.sku_code)));
+      const c = {};
+      (data || []).forEach(r => { c[r.id] = r.sku_code; });
+      setCodes(c);
+    } catch (e) { setRows([]); }
+  }, []);
+  useEffect(() => { load(); }, []);
+  useEffect(() => { const h = () => loadParts(); window.addEventListener('sku-parts-changed', h); return () => window.removeEventListener('sku-parts-changed', h); }, [loadParts]);
+  const decide = async (r, decision) => {
+    const finalCode = (codes[r.id] || '').trim().toUpperCase();
+    let note = null;
+    if (decision === 'rejected') { note = window.prompt('Reason for rejecting (sent to ' + (r.requested_by_name || 'the requester') + ' by email):', ''); if (note === null) return; }
+    setBusyId(r.id);
+    try {
+      const uid = session.user.id;
+      if (decision === 'approved') {
+        if (/(^|-)TBC(-|$)/.test(finalCode)) throw new Error('Replace TBC with the final code first.');
+        if (existing.has(finalCode)) throw new Error(finalCode + ' already exists. Reject it, or change the code.');
+        if (finalCode !== r.sku_code) { const { error } = await sb.from('sku_requests').update({ sku_code: finalCode }).eq('id', r.id); if (error) throw error; }
+        await createSkuFromRequest({ ...r, sku_code: finalCode });
+      }
+      const { error } = await sb.from('sku_requests').update({ status: decision, reviewed_by: uid, reviewed_at: new Date().toISOString(), review_note: note || null }).eq('id', r.id);
+      if (error) throw error;
+      await load();
+      onChanged && onChanged();
+    } catch (e) {
+      alert('Could not record decision: ' + (e.message || ''));
     }
-  }, check.message))), /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-2 gap-3"
-  }, /*#__PURE__*/React.createElement(Field, {
-    label: "Product name"
-  }, /*#__PURE__*/React.createElement("input", {
-    value: productTitle,
-    onChange: e => setProductTitle(e.target.value),
-    className: "w-full border border-line bg-white px-3 py-2"
-  })), /*#__PURE__*/React.createElement(Field, {
-    label: "Variant"
-  }, /*#__PURE__*/React.createElement("input", {
-    value: variantTitle,
-    onChange: e => setVariantTitle(e.target.value),
-    placeholder: "e.g. Black / Small",
-    className: "w-full border border-line bg-white px-3 py-2"
-  })), /*#__PURE__*/React.createElement(Field, {
-    label: "Store"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: storeId || '',
-    onChange: e => setStoreId(e.target.value),
-    className: "w-full border border-line bg-white px-3 py-2"
-  }, stores.map(s => /*#__PURE__*/React.createElement("option", {
-    key: s.id,
-    value: s.id
-  }, s.name)))), /*#__PURE__*/React.createElement(Field, {
-    label: "Category"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: category,
-    onChange: e => setCategory(e.target.value),
-    className: "w-full border border-line bg-white px-3 py-2"
-  }, /*#__PURE__*/React.createElement("option", {
-    value: "bags"
-  }, "bags"), /*#__PURE__*/React.createElement("option", {
-    value: "accessories"
-  }, "accessories"), /*#__PURE__*/React.createElement("option", {
-    value: "clothing"
-  }, "clothing"))), /*#__PURE__*/React.createElement(Field, {
-    label: "Weight (g)",
-    hint: "Used for shipping cost in the simulator."
-  }, /*#__PURE__*/React.createElement("input", {
-    value: weight,
-    onChange: e => setWeight(e.target.value),
-    inputMode: "decimal",
-    className: "w-full border border-line bg-white px-3 py-2 num text-right"
-  })), /*#__PURE__*/React.createElement(Field, {
-    label: "Supplier"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: supplier,
-    onChange: e => setSupplier(e.target.value),
-    className: "w-full border border-line bg-white px-3 py-2"
-  }, (suppliers || []).map(s => /*#__PURE__*/React.createElement("option", {
-    key: s.short_code,
-    value: s.short_code
-  }, s.short_code)))), /*#__PURE__*/React.createElement(Field, {
-    label: "RRP (EUR)"
-  }, /*#__PURE__*/React.createElement("input", {
-    value: priceEur,
-    onChange: e => setPriceEur(e.target.value),
-    inputMode: "decimal",
-    placeholder: "0.00",
-    className: "w-full border border-line bg-white px-3 py-2 num text-right"
-  })), /*#__PURE__*/React.createElement(Field, {
-    label: parity ? 'RRP (USD) — parity' : 'RRP (USD)'
-  }, /*#__PURE__*/React.createElement("input", {
-    value: parity ? priceEur : priceUsd,
-    disabled: parity,
-    onChange: e => setPriceUsd(e.target.value),
-    inputMode: "decimal",
-    placeholder: "0.00",
-    className: "w-full border border-line px-3 py-2 num text-right " + (parity ? 'bg-imgbg text-metal' : 'bg-white')
-  }))), /*#__PURE__*/React.createElement("label", {
-    className: "flex items-center gap-2 text-sm mb-3"
-  }, /*#__PURE__*/React.createElement("input", {
-    type: "checkbox",
-    checked: parity,
-    onChange: e => setParity(e.target.checked),
-    className: "accent-ink"
-  }), /*#__PURE__*/React.createElement("span", {
-    className: "text-metal"
-  }, "Same figure in USD and EUR (parity pricing)")), /*#__PURE__*/React.createElement(Field, {
-    label: "Reason for the request"
-  }, /*#__PURE__*/React.createElement("input", {
-    value: reason,
-    onChange: e => setReason(e.target.value),
-    placeholder: "e.g. new colourway launching October",
-    className: "w-full border border-line bg-white px-3 py-2"
-  })), msg && /*#__PURE__*/React.createElement("div", {
-    className: "text-sm mb-3 " + (msg.tone === 'error' ? 'text-error' : 'text-success')
-  }, msg.text), /*#__PURE__*/React.createElement("div", {
-    className: "flex items-center gap-3"
-  }, /*#__PURE__*/React.createElement("button", {
-    onClick: submit,
-    disabled: busy || !check.ok,
-    className: "bg-ink text-bone disp font-semibold px-6 py-2 disabled:opacity-40"
-  }, busy ? 'Saving…' : canApprove ? 'Create product' : 'Submit for approval'), /*#__PURE__*/React.createElement("button", {
-    onClick: onCancel,
-    disabled: busy,
-    className: "disp px-4 py-2 border border-line bg-white"
-  }, "Cancel"), !canApprove && /*#__PURE__*/React.createElement("span", {
-    className: "text-metal text-sm ml-auto"
-  }, "Goes to an approver — nothing is added until approved."))));
+    setBusyId(null);
+  };
+  if (!rows || rows.length === 0) return null;
+  return RC('div', { className: "mb-8" },
+    RC('h2', { className: "disp text-lg font-bold tracking-tight mb-1" }, "New products awaiting approval"),
+    RC('div', { className: "text-xs text-metal mb-2" }, "Approving creates the SKU as a draft, with its supplier config. You can change the code before approving."),
+    RC('div', { className: "divide-y divide-line border border-line bg-white" }, rows.map(r => {
+      const c = (codes[r.id] || '').toUpperCase();
+      const st = parts ? skuCheckLocal(c, parts) : 'ok';
+      const exists = existing.has(c);
+      return RC('div', { key: r.id, className: "px-4 py-3" },
+        RC('div', { className: "flex justify-between items-start gap-4" },
+          RC('div', { className: "min-w-0 flex-1" },
+            RC('div', { className: "disp font-semibold" }, r.product_title, ' ', r.variant_title ? '· ' + r.variant_title : ''),
+            RC('div', { className: "flex items-center gap-2 mt-1" },
+              RC('input', { value: codes[r.id] || '', onChange: e => setCodes({ ...codes, [r.id]: e.target.value.toUpperCase() }), className: "num text-sm border border-line px-2 py-1 w-72" + (st === 'ok' && !exists ? '' : ' border-error') }),
+              r.code_status === 'needs_code' && RC(Badge, { tone: 'warn' }, 'code to finish'),
+              r.code_status === 'manual' && RC(Badge, { tone: 'error' }, 'typed by hand'),
+              r.code_status === 'builder' && RC(Badge, { tone: 'success' }, 'from code list')),
+            r.code_note && RC('div', { className: "text-sm mt-1" }, RC('b', null, 'Missing part: '), r.code_note),
+            (exists || (st !== 'ok' && st !== 'needs_code') || st === 'needs_code') && RC('div', { className: "text-xs text-error mt-1" },
+              exists ? c + ' already exists. If this replaces the same product, keep the existing SKU and reject this.' : st === 'needs_code' ? 'Replace TBC with the final code. Add any new part under SKU code list below first.' : st),
+            RC('div', { className: "text-xs text-metal mt-1" }, r.category, ' · ', r.weight_grams ? r.weight_grams + 'g' : 'no weight', ' ·', r.retail_price != null ? ' €' + Number(r.retail_price).toFixed(2) : ' no price', ' · ', r.supplier_code || 'no supplier'),
+            RC('div', { className: "text-sm mt-1" }, r.reason, ' ', RC('span', { className: "text-metal" }, '— ', r.requested_by_name))),
+          RC('div', { className: "flex gap-2 shrink-0" },
+            RC('button', { disabled: busyId === r.id, onClick: () => decide(r, 'approved'), style: { background: '#4fa826', color: '#fff' }, className: "disp text-xs px-4 py-1 disabled:opacity-40" }, "Approve"),
+            RC('button', { disabled: busyId === r.id, onClick: () => decide(r, 'rejected'), style: { background: '#f73e3c', color: '#fff' }, className: "disp text-xs px-4 py-1 disabled:opacity-40" }, "Reject"))));
+    })));
+}
+
+/* Ernest's list of code parts (approvers can add and switch off parts). */
+function SkuCodeRules() {
+  const [parts, load] = useSkuParts();
+  const [open, setOpen] = useState(false);
+  const [brand, setBrand] = useState('CG');
+  const [form, setForm] = useState({ kind: 'family', code: '', label: '' });
+  const [msg, setMsg] = useState(null);
+  const changed = async () => { await load(); window.dispatchEvent(new Event('sku-parts-changed')); };
+  const add = async () => {
+    const code = form.code.trim().toUpperCase();
+    if (!/^[A-Z0-9]{1,8}$/.test(code) || code === 'TBC') { setMsg({ tone: 'error', text: 'Codes are 1–8 capital letters or numbers.' }); return; }
+    if (!form.label.trim()) { setMsg({ tone: 'error', text: 'Add a name for the part.' }); return; }
+    const { error } = await sb.from('sku_code_parts').insert({ brand, kind: form.kind, code, label: form.label.trim(), added_by: null });
+    if (error) { setMsg({ tone: 'error', text: error.message }); return; }
+    setForm({ ...form, code: '', label: '' });
+    setMsg({ tone: 'success', text: 'Added ' + code + '.' });
+    changed();
+  };
+  const toggle = async p => {
+    if (p.active && !window.confirm('Switch off ' + p.code + ' (' + p.label + ')? Existing SKUs keep their codes; it just stops appearing in the builder.')) return;
+    const { error } = await sb.from('sku_code_parts').update({ active: !p.active }).eq('id', p.id);
+    if (error) { setMsg({ tone: 'error', text: error.message }); return; }
+    changed();
+  };
+  return RC('div', { className: "mb-8 border border-line bg-white" },
+    RC('button', { onClick: () => setOpen(!open), className: "w-full flex justify-between items-center px-4 py-3" },
+      RC('span', { className: "disp text-lg font-bold tracking-tight" }, "SKU code list"),
+      RC('span', { className: "text-xs text-metal" }, (open ? 'Hide' : 'Show') + ' · the parts the code builder offers (owner: Ernest)')),
+    open && RC('div', { className: "px-4 pb-4" },
+      RC('div', { className: "flex gap-2 mb-3" }, ['CG', 'RG'].map(b => RC('button', { key: b, onClick: () => setBrand(b), className: "disp text-xs px-3 py-1.5 border " + (brand === b ? 'bg-ink text-bone border-ink' : 'bg-white border-line') }, b === 'CG' ? 'CG · Concept Global' : 'RG · Robust Goods'))),
+      !parts ? RC('div', { className: "text-metal text-sm" }, 'Loading…') :
+        SKU_KINDS.map(([k, label]) => RC('div', { key: k, className: "mb-3" },
+          RC('div', { className: "text-[10px] disp tracking-widest text-metal mb-1" }, label.toUpperCase() + (k === 'variant' ? ' (optional, last part, e.g. material or version)' : '')),
+          RC('div', { className: "flex flex-wrap gap-1" },
+            parts.filter(p => p.brand === brand && p.kind === k).map(p => RC('button', { key: p.id, onClick: () => toggle(p), title: p.active ? 'Click to switch off' : 'Click to switch back on',
+              className: "text-xs border px-2 py-1 " + (p.active ? 'border-line bg-bone' : 'border-line bg-white text-metal line-through') }, RC('b', null, p.code), ' ', p.label)),
+            parts.filter(p => p.brand === brand && p.kind === k).length === 0 && RC('span', { className: "text-xs text-metal" }, 'None yet')))),
+      RC('div', { className: "flex flex-wrap items-end gap-2 border-t border-line pt-3" },
+        RC(Field, { label: "Add to " + brand }, RC('select', { value: form.kind, onChange: e => setForm({ ...form, kind: e.target.value }), className: "border border-line bg-white px-2 py-2 text-sm" }, SKU_KINDS.map(([k, l]) => RC('option', { key: k, value: k }, l)))),
+        RC(Field, { label: "Code" }, RC('input', { value: form.code, onChange: e => setForm({ ...form, code: e.target.value.toUpperCase() }), placeholder: "e.g. PNK", className: "border border-line bg-white px-2 py-2 text-sm w-28 num" })),
+        RC(Field, { label: "Name" }, RC('input', { value: form.label, onChange: e => setForm({ ...form, label: e.target.value }), placeholder: "e.g. Pink", className: "border border-line bg-white px-2 py-2 text-sm w-56" })),
+        RC('div', { className: "mb-3" }, RC('button', { onClick: add, className: "bg-ink text-bone disp text-xs font-semibold px-4 py-2" }, "Add"))),
+      msg && RC('div', { className: "text-sm " + (msg.tone === 'error' ? 'text-error' : 'text-success') }, msg.text)));
 }
 
 /* Create the actual SKU (and a supplier config) from an approved request. */
@@ -4126,91 +4141,6 @@ async function createSkuFromRequest(r) {
   return sku.id;
 }
 
-/* Pending product requests, shown to approvers in the Approvals tab. */
-function ProductRequests({
-  session,
-  onChanged
-}) {
-  const [rows, setRows] = useState(null);
-  const [busyId, setBusyId] = useState(null);
-  const load = useCallback(async () => {
-    try {
-      const {
-        data
-      } = await withRetry(() => sb.from('sku_requests').select('*').eq('status', 'pending').order('created_at', {
-        ascending: false
-      }));
-      setRows(data || []);
-    } catch (e) {
-      setRows([]);
-    }
-  }, []);
-  useEffect(() => {
-    load();
-  }, []);
-  const decide = async (r, decision) => {
-    setBusyId(r.id);
-    try {
-      const uid = session.user.id;
-      if (decision === 'approved') await createSkuFromRequest(r);
-      await sb.from('sku_requests').update({
-        status: decision,
-        reviewed_by: uid,
-        reviewed_at: new Date().toISOString()
-      }).eq('id', r.id);
-      await load();
-      onChanged && onChanged();
-    } catch (e) {
-      alert('Could not record decision: ' + (e.message || ''));
-    }
-    setBusyId(null);
-  };
-  if (!rows || rows.length === 0) return null;
-  return /*#__PURE__*/React.createElement("div", {
-    className: "mb-8"
-  }, /*#__PURE__*/React.createElement("h2", {
-    className: "disp text-lg font-bold tracking-tight mb-1"
-  }, "New products awaiting approval"), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-metal mb-2"
-  }, "Approving creates the SKU as a draft, with its supplier config."), /*#__PURE__*/React.createElement("div", {
-    className: "divide-y divide-line border border-line bg-white"
-  }, rows.map(r => /*#__PURE__*/React.createElement("div", {
-    key: r.id,
-    className: "px-4 py-3"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex justify-between items-start gap-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "min-w-0"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "disp font-semibold"
-  }, r.product_title, " ", r.variant_title ? '· ' + r.variant_title : ''), /*#__PURE__*/React.createElement("div", {
-    className: "num text-sm"
-  }, r.sku_code), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-metal mt-1"
-  }, r.category, " · ", r.weight_grams ? r.weight_grams + 'g' : 'no weight', " ·", r.retail_price != null ? ' €' + Number(r.retail_price).toFixed(2) : ' no price', " ·", r.supplier_code || 'no supplier'), /*#__PURE__*/React.createElement("div", {
-    className: "text-sm mt-1"
-  }, r.reason, " ", /*#__PURE__*/React.createElement("span", {
-    className: "text-metal"
-  }, "— ", r.requested_by_name))), /*#__PURE__*/React.createElement("div", {
-    className: "flex gap-2 shrink-0"
-  }, /*#__PURE__*/React.createElement("button", {
-    disabled: busyId === r.id,
-    onClick: () => decide(r, 'approved'),
-    style: {
-      background: '#4fa826',
-      color: '#fff'
-    },
-    className: "disp text-xs px-4 py-1 disabled:opacity-40"
-  }, "Approve"), /*#__PURE__*/React.createElement("button", {
-    disabled: busyId === r.id,
-    onClick: () => decide(r, 'rejected'),
-    style: {
-      background: '#f73e3c',
-      color: '#fff'
-    },
-    className: "disp text-xs px-4 py-1 disabled:opacity-40"
-  }, "Reject")))))));
-}
 function MarginSimulator() {
   const PAYMENT_PCT = 3;
   // editable FX — rates are "per 1 USD"
