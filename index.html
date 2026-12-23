@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v26 · change supplier</div>
+<div id="verbadge">v27 · edit sku code</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1993,7 +1993,24 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
-        RC('div', { className: "text-[11px] text-metal/70 num" }, sku?.sku_code),
+        RC('div', { className: "text-[11px] text-metal/70 num flex gap-3 items-center" }, sku?.sku_code,
+          profile.role === 'coo' && RC('button', {
+            onClick: async () => {
+              const typed = window.prompt('New SKU code for ' + sku.sku_code, sku.sku_code);
+              if (typed === null) return;
+              const cg = /^CG-/i.test(sku.sku_code);
+              const code = cg ? typed.trim().toUpperCase() : typed.trim();
+              if (!code || code === sku.sku_code) return;
+              if (cg) { const chk = checkSkuCode(code); if (!chk.ok) { alert(chk.message); return; } }
+              if (!window.confirm('Change ' + sku.sku_code + ' to ' + code + '?\n\nAlso use the new code in the freight sheet and anywhere else that uses the old one.')) return;
+              try {
+                const { error } = await sb.rpc('rename_sku', { p_sku_id: sku.id, p_new_code: code });
+                if (error) throw error;
+                onSaved && onSaved();
+              } catch (e) { alert('Could not change the code: ' + (e.message || 'unknown error')); }
+            },
+            className: "disp text-xs text-slateblue hover:text-ink"
+          }, 'Edit code')),
         RC(SkuWeight, { key: sku.id, sku, profile, onSaved })),
       RC('div', { className: "flex gap-2 flex-wrap justify-end" }, profile.role !== 'viewer' && RC('button', {
         onClick: () => { setReplacing(null); setAddingFor(sku.id); },
