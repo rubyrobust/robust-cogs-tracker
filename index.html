@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v32 · PO price from unit costs</div>
+<div id="verbadge">v33 · invoice PDFs + lines</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -6189,6 +6189,7 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
               RC('span', { className: "disp font-semibold" }, x.invoice_ref),
               RC('span', { className: "text-metal" }, x.supplier_name + (x.entity ? ' · ' + x.entity : '')),
               RC('span', { className: "text-metal" }, 'invoiced ' + poDate(x.invoice_date) + (x.due_date ? ' · due ' + poDate(x.due_date) : '')),
+              x.file_path && RC('button', { onClick: () => invOpenFile(x.file_path), className: "text-xs text-metal hover:text-ink underline" }, '📄 View invoice'),
               RC('span', { className: "num ml-auto" }, poMoney2(x.amount_usd)),
               RC(Badge, { tone: payTone[x.pay_status] }, payLabel[x.pay_status] || x.pay_status)),
             payments.filter(p => p.invoice_id === x.id).map(p => RC('div', { key: p.id, className: "text-xs text-metal ml-4 mt-0.5" },
@@ -6273,6 +6274,17 @@ const INV_PAY = { paid: 'Paid', part_paid: 'Part paid', unpaid: 'Unpaid', overdu
 const INV_TONE = { paid: 'success', part_paid: 'warn', unpaid: 'muted', overdue: 'error' };
 const INV_ENTITIES = ['Robust Goods OY', 'Robust Goods LLC'];
 
+// Open the original invoice file (private storage, signed link valid 10 minutes)
+async function invOpenFile(path) {
+  const w = window.open('', '_blank');
+  try {
+    const { data, error } = await sb.storage.from('invoice-files').createSignedUrl(path, 600);
+    if (error) throw error;
+    if (w) w.location = data.signedUrl; else window.location.href = data.signedUrl;
+  } catch (e) { if (w) w.close(); window.alert('Could not open the file: ' + poErr(e)); }
+}
+const invSafeName = n => String(n || 'invoice').replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
+
 function SupplierInvoices({ profile }) {
   const canApprove = !!profile.can_approve;
   const [rows, setRows] = useState([]);
@@ -6310,7 +6322,7 @@ function SupplierInvoices({ profile }) {
     if (q.trim()) { const s = q.trim().toLowerCase(); l = l.filter(r => [r.invoice_ref, r.supplier_name, r.description, r.po_number, r.shipment_ref].some(v => (v || '').toLowerCase().includes(s))); }
     return [...l].sort((a, b) => String(b.invoice_date || '').localeCompare(String(a.invoice_date || '')));
   }, [rows, statusF, classF, entF, q]);
-  if (open) return RC(InvoiceEditor, { id: open === 'new' ? null : open, profile, pos, suppliers, names: [...new Set(rows.map(r => r.supplier_name))].sort(), onClose: () => { setOpen(null); load(); } });
+  if (open) return RC(InvoiceEditor, { id: open === 'new' ? null : open, profile, pos, suppliers, names: [...new Set(rows.map(r => r.supplier_name))].sort(), onClose: () => { setOpen(null); load(); }, onCreated: nid => setOpen(nid) });
   const openRows = rows.filter(r => r.pay_status !== 'paid');
   const overdue = rows.filter(r => r.pay_status === 'overdue');
   const soon = openRows.filter(r => r.due_date && r.pay_status !== 'overdue' && (new Date(r.due_date) - new Date()) / 864e5 <= 14);
@@ -6339,7 +6351,7 @@ function SupplierInvoices({ profile }) {
         RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" }, RC('tr', null,
           ['Invoice', 'Supplier', 'Type', 'Company', 'PO', 'Invoiced', 'Due', 'Amount', 'Paid', 'Still owed', ''].map((h, i) => RC('th', { key: i, className: "px-3 py-2 " + (i >= 7 && i <= 9 ? 'text-right' : 'text-left') }, h)))),
         RC('tbody', null, shown.map(r => RC('tr', { key: r.id, onClick: () => setOpen(r.id), className: "border-t border-line cursor-pointer hover:bg-imgbg" },
-          RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, r.invoice_ref),
+          RC('td', { className: "px-3 py-2 disp font-semibold whitespace-nowrap" }, r.invoice_ref, r.file_path && RC('button', { title: 'Open the original invoice', onClick: e => { e.stopPropagation(); invOpenFile(r.file_path); }, className: "ml-2 text-xs font-normal text-metal hover:text-ink" }, '📎')),
           RC('td', { className: "px-3 py-2" }, r.supplier_name),
           RC('td', { className: "px-3 py-2" }, INV_CLASS[r.classification]),
           RC('td', { className: "px-3 py-2 text-xs" }, (r.entity || '—').replace('Robust Goods ', '')),
@@ -6352,7 +6364,7 @@ function SupplierInvoices({ profile }) {
           RC('td', { className: "px-3 py-2 text-right" }, RC(Badge, { tone: INV_TONE[r.pay_status] }, INV_PAY[r.pay_status])))))));
 }
 
-function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }) {
+function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, onCreated, presetPo }) {
   const canApprove = !!profile.can_approve;
   const blank = { invoice_ref: '', supplier_name: '', classification: 'inventory', entity: '', location: '', description: '', invoice_date: poToday(), due_date: '', amount_usd: '', po_id: presetPo || '', shipment_ref: '', remarks: '' };
   const [f, setF] = useState(blank);
@@ -6361,9 +6373,12 @@ function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }
   const [np, setNp] = useState({ amount: '', date: poToday(), ref: '' });
   const [msg, setMsg] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [poLines, setPoLines] = useState([]);
+  const fileRef = useRef(null);
   const load = useCallback(async () => {
     if (!id) return;
-    const { data } = await sb.from('invoice_summary').select('*').eq('id', id).single();
+    const { data } = await sb.from('invoice_summary').select('*').eq('id', id).maybeSingle();
+    if (!data) return;
     setInv(data);
     setF({ invoice_ref: data.invoice_ref || '', supplier_name: data.supplier_name || '', classification: data.classification, entity: data.entity || '', location: data.location || '', description: data.description || '',
       invoice_date: data.invoice_date || '', due_date: data.due_date || '', amount_usd: data.amount_usd != null ? String(data.amount_usd) : '', po_id: data.po_id || '', shipment_ref: data.shipment_ref || '', remarks: data.remarks || '' });
@@ -6380,8 +6395,40 @@ function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }
     const row = { invoice_ref: f.invoice_ref.trim(), supplier_name: f.supplier_name.trim(), supplier_id: sup ? sup.id : null, classification: f.classification, entity: f.entity || null, location: f.location || null,
       description: f.description || null, invoice_date: f.invoice_date || null, due_date: f.due_date || null, amount_usd: num(f.amount_usd), po_id: f.po_id || null, shipment_ref: f.shipment_ref || null, remarks: f.remarks || null, updated_at: new Date().toISOString() };
     if (id) { const { error } = await sb.from('supplier_invoices').update(row).eq('id', id); if (error) throw error; await load(); }
-    else { const { error } = await sb.from('supplier_invoices').insert({ ...row, source: 'erp' }); if (error) throw error; onClose(); }
-  }, 'Saved.');
+    else {
+      const { data, error } = await sb.from('supplier_invoices').insert({ ...row, source: 'erp' }).select('id').single();
+      if (error) throw error;
+      if (onCreated) onCreated(data.id); else onClose();
+    }
+  }, id ? 'Saved.' : 'Invoice added. Now attach the PDF and add any payments.');
+  // PO lines for the linked PO (what the invoice should be for)
+  useEffect(() => {
+    let live = true;
+    if (!f.po_id) { setPoLines([]); return; }
+    sb.from('po_lines').select('id,sku_code,description,qty,unit_cost,agreed_unit_cost,line_type,charge_category,sort_order').eq('po_id', f.po_id).order('sort_order')
+      .then(({ data }) => { if (live) setPoLines(data || []); });
+    return () => { live = false; };
+  }, [f.po_id]);
+  const uploadFile = file => run(async () => {
+    if (!file) return;
+    if (file.size > 20 * 1024 * 1024) throw new Error('The file is over 20 MB.');
+    if (!/pdf|png|jpe?g/i.test(file.type)) throw new Error('Upload a PDF, PNG or JPG.');
+    const path = id + '/' + Date.now() + '-' + invSafeName(file.name);
+    const { error } = await sb.storage.from('invoice-files').upload(path, file, { contentType: file.type, upsert: false });
+    if (error) throw error;
+    const old = inv && inv.file_path;
+    const { error: e2 } = await sb.from('supplier_invoices').update({ file_path: path, file_name: file.name, updated_at: new Date().toISOString() }).eq('id', id);
+    if (e2) throw e2;
+    if (old) await sb.storage.from('invoice-files').remove([old]);
+    if (fileRef.current) fileRef.current.value = '';
+    await load();
+  }, 'Invoice file attached.');
+  const removeFile = () => { if (!window.confirm('Remove the attached file ' + (inv.file_name || '') + '?')) return; run(async () => {
+    const { error } = await sb.from('supplier_invoices').update({ file_path: null, file_name: null, updated_at: new Date().toISOString() }).eq('id', id);
+    if (error) throw error;
+    await sb.storage.from('invoice-files').remove([inv.file_path]);
+    await load();
+  }, 'File removed.'); };
   const addPay = () => run(async () => {
     if (!(num(np.amount) > 0) || !np.date) throw new Error('Enter the amount and the date paid.');
     const seq = Math.max(0, ...pays.map(p => p.seq)) + 1;
@@ -6424,6 +6471,43 @@ function InvoiceEditor({ id, profile, pos, suppliers, names, onClose, presetPo }
         id && canApprove && RC('button', { onClick: delInv, disabled: busy, className: "disp text-sm border border-error text-error bg-white px-4 py-2 ml-auto" }, 'Delete invoice'))),
     f.classification === 'inventory' && !f.po_id && RC('div', { className: "bg-warn/20 text-sm px-4 py-2 mb-4" }, 'Link this inventory invoice to its PO so we can check it against the PO and unit costs.'),
     po && RC('div', { className: "text-sm text-metal mb-4" }, 'Linked to ', RC('b', null, po.po_number), ' (' + (PO_STATUS_LABEL[po.status] || po.status).toLowerCase() + '). Payments here set the PO deposit and balance paid dates.'),
+    id && inv && RC('div', { className: "bg-white border border-line px-4 py-3 mb-4 flex flex-wrap items-center gap-3 text-sm" },
+      RC('span', { className: "disp font-semibold" }, "Original invoice"),
+      inv.file_path
+        ? [RC('button', { key: 'o', onClick: () => invOpenFile(inv.file_path), className: "disp text-sm font-semibold bg-ink text-bone px-4 py-1.5 hover:bg-navy" }, '📄 View ' + (inv.file_name || 'invoice')),
+           RC('label', { key: 'r', className: "disp text-xs border border-line bg-white px-3 py-1.5 cursor-pointer hover:bg-imgbg" }, 'Replace', RC('input', { type: 'file', accept: 'application/pdf,image/png,image/jpeg', className: 'hidden', onChange: e => uploadFile(e.target.files[0]) })),
+           RC('button', { key: 'x', onClick: removeFile, disabled: busy, className: "disp text-xs text-metal hover:text-error" }, 'Remove')]
+        : [RC('span', { key: 't', className: "text-metal" }, 'No file yet. Attach the PDF so anyone can check bank details and small print.'),
+           RC('label', { key: 'u', className: "disp text-xs font-semibold border border-ink bg-white px-3 py-1.5 cursor-pointer hover:bg-imgbg" }, busy ? 'Uploading…' : 'Upload PDF', RC('input', { ref: fileRef, type: 'file', accept: 'application/pdf,image/png,image/jpeg', className: 'hidden', onChange: e => uploadFile(e.target.files[0]) }))]),
+    f.po_id && (() => {
+      const lineTotal = poLines.reduce((a, l) => a + Number(l.qty || 0) * Number(l.unit_cost || 0), 0);
+      const amt = num(f.amount_usd) || 0;
+      const diff = Math.round((amt - lineTotal) * 100) / 100;
+      return RC('div', { className: "mb-4" },
+        RC('div', { className: "flex items-center justify-between mb-2" },
+          RC('div', { className: "disp text-sm font-semibold" }, "What this invoice is for" + (po ? ' (' + po.po_number + ' lines)' : '')),
+          RC('div', { className: "text-xs text-metal" }, "From the linked PO")),
+        poLines.length === 0 ? RC('div', { className: "bg-white border border-dashed border-line px-4 py-3 text-sm text-metal" }, "The linked PO has no lines yet.")
+        : RC('table', { className: "w-full text-sm border border-line bg-white" },
+          RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" }, RC('tr', null,
+            ['SKU', 'Description', 'Qty', 'Unit cost', 'Line total'].map((h, i) => RC('th', { key: i, className: "px-3 py-2 " + (i >= 2 ? 'text-right' : 'text-left') }, h)))),
+          RC('tbody', null,
+            poLines.map(l => {
+              const off = l.line_type !== 'charge' && l.agreed_unit_cost != null && Number(l.unit_cost) !== Number(l.agreed_unit_cost);
+              return RC('tr', { key: l.id, className: "border-t border-line" },
+                RC('td', { className: "px-3 py-2 disp whitespace-nowrap" }, l.line_type === 'charge' ? (l.charge_category || 'Charge') : l.sku_code),
+                RC('td', { className: "px-3 py-2 text-metal" }, l.description || ''),
+                RC('td', { className: "px-3 py-2 num text-right" }, Number(l.qty || 0).toLocaleString()),
+                RC('td', { className: "px-3 py-2 num text-right" + (off ? ' text-error font-semibold' : '') }, poMoney2(l.unit_cost), off && RC('div', { className: "text-[11px] font-normal" }, 'unit cost ' + poMoney2(l.agreed_unit_cost))),
+                RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(Number(l.qty || 0) * Number(l.unit_cost || 0))));
+            }),
+            RC('tr', { className: "border-t border-line bg-imgbg font-semibold" },
+              RC('td', { className: "px-3 py-2", colSpan: 4 }, 'PO lines total'),
+              RC('td', { className: "px-3 py-2 num text-right" }, poMoney2(lineTotal))),
+            amt > 0 && RC('tr', { className: "border-t border-line " + (Math.abs(diff) > 0.5 ? 'bg-error/10' : 'bg-success/10') },
+              RC('td', { className: "px-3 py-2", colSpan: 4 }, Math.abs(diff) > 0.5 ? 'Invoice is ' + (diff > 0 ? 'more' : 'less') + ' than the PO lines by' : 'Invoice matches the PO lines'),
+              RC('td', { className: "px-3 py-2 num text-right " + (Math.abs(diff) > 0.5 ? 'text-error' : 'text-success') }, Math.abs(diff) > 0.5 ? (diff > 0 ? '+' : '−') + poMoney2(Math.abs(diff)) : '✓')))));
+    })(),
     id && RC('div', null,
       RC('div', { className: "disp text-sm font-semibold mb-2" }, "Payments"),
       RC('table', { className: "w-full text-sm border border-line bg-white" },
