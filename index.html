@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v33 · invoice PDFs + lines</div>
+<div id="verbadge">v34 · agreed prices hidden</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -915,11 +915,14 @@ function Tracker({
   const [selSkuId, setSelSkuId] = useState(null);
   const [selConfigId, setSelConfigId] = useState(null);
   // v13: agreed prices + checker (Concept Global)
+  // v34: hidden, not deleted. Set to true to bring back the tab and dashboard banner.
+  const SHOW_AGREED_PRICES = false;
   const [agreed, setAgreed] = useState([]);
   const [agreedLoading, setAgreedLoading] = useState(true);
   const [agreedErr, setAgreedErr] = useState('');
   const [agreedFilter, setAgreedFilter] = useState('all');
   const loadAgreed = useCallback(async () => {
+    if (!SHOW_AGREED_PRICES) return;
     try {
       const rows = await fetchAllRows('v_agreed_prices_current', '*');
       setAgreed(rows);
@@ -1099,7 +1102,7 @@ function Tracker({
   }, "Landed margin"), /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'simulator',
     onClick: () => setView('simulator')
-  }, "Margin simulator"), /*#__PURE__*/React.createElement(TopTab, {
+  }, "Margin simulator"), SHOW_AGREED_PRICES && /*#__PURE__*/React.createElement(TopTab, {
     active: view === 'agreed',
     onClick: () => setView('agreed')
   }, "Agreed prices", agreedDiffer > 0 && /*#__PURE__*/React.createElement(Badge, {
