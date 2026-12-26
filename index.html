@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v34 · agreed prices hidden</div>
+<div id="verbadge">v36 · edit retail prices</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -2008,6 +2008,61 @@ function SkuCodeForm({ sku, onSaved, onClose }) {
       RC('button', { onClick: onClose, disabled: busy, className: link }, 'Cancel'),
       parts && RC('button', { onClick: () => { if (!manual) setTyped(code); setManual(!manual); }, disabled: busy, className: link }, manual ? 'Use the pickers' : 'Type it myself')));
 }
+/* EDIT RETAIL PRICE (v36): change a SKU's EUR and USD retail price */
+function SkuPrice({ sku, profile, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  const [eur, setEur] = useState('');
+  const [usd, setUsd] = useState('');
+  const [same, setSame] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const has = v => v !== null && v !== undefined && Number(v) > 0;
+  const parse = t => {
+    const s = String(t).trim().replace(',', '.');
+    if (s === '') return null;
+    return /^\d+(\.\d{1,2})?$/.test(s) && Number(s) > 0 ? Number(s) : NaN;
+  };
+  const open = () => {
+    const e = has(sku.retail_price) ? Number(sku.retail_price).toFixed(2) : '';
+    const u = has(sku.retail_price_usd) ? Number(sku.retail_price_usd).toFixed(2) : '';
+    setEur(e); setUsd(u); setSame(u === '' || u === e); setErr(''); setEditing(true);
+  };
+  const save = async () => {
+    const e = parse(eur), u = same ? e : parse(usd);
+    if (Number.isNaN(e) || Number.isNaN(u)) return setErr('Enter a price like 69.90, or leave it empty for no price.');
+    setBusy(true); setErr('');
+    try {
+      const { data, error } = await sb.from('skus').update({ retail_price: e, retail_price_usd: u }).eq('id', sku.id).select('id');
+      if (error) throw error;
+      if (!data || !data.length) throw new Error('Nothing was changed. Reload and try again.');
+      setEditing(false);
+      onSaved && onSaved();
+    } catch (x) { setErr('Could not save the price: ' + (x.message || 'unknown error')); }
+    setBusy(false);
+  };
+  const keys = ev => { if (ev.key === 'Enter') save(); if (ev.key === 'Escape') setEditing(false); };
+  const link = "disp text-xs text-slateblue hover:text-ink";
+  const box = "border border-line px-2 py-1 num text-right ";
+  const any = has(sku.retail_price) || has(sku.retail_price_usd);
+  if (!editing) return RC('div', { className: "flex gap-3 items-center mt-2 text-sm" },
+    RC('span', { className: any ? "num" : "text-error" }, any
+      ? 'Retail: ' + (has(sku.retail_price) ? EUR(sku.retail_price) : 'no €') + ' · ' + (has(sku.retail_price_usd) ? USD(sku.retail_price_usd) : 'no $')
+      : 'No retail price'),
+    profile.role !== 'viewer' && RC('button', { onClick: open, className: link }, any ? 'Edit price' : '+ Add price'));
+  return RC('div', { className: "mt-2 text-sm" },
+    RC('div', { className: "flex gap-2 items-center flex-wrap" },
+      RC('span', null, 'Retail €'),
+      RC('input', { autoFocus: true, value: eur, inputMode: 'decimal', onChange: e => { setEur(e.target.value); setErr(''); }, onKeyDown: keys, className: box + "bg-white", style: { width: 90 } }),
+      RC('span', null, '$'),
+      RC('input', { value: same ? eur : usd, disabled: same, inputMode: 'decimal', onChange: e => { setUsd(e.target.value); setErr(''); }, onKeyDown: keys, className: box + (same ? "bg-imgbg text-metal" : "bg-white"), style: { width: 90 } }),
+      RC('label', { className: "flex gap-1 items-center text-xs" },
+        RC('input', { type: 'checkbox', checked: same, onChange: e => { setSame(e.target.checked); if (!e.target.checked && usd === '') setUsd(eur); } }),
+        'Same number in $'),
+      RC('button', { onClick: save, disabled: busy, className: "disp text-xs bg-ink text-bone px-3 py-1.5 disabled:opacity-40" }, busy ? 'Saving…' : 'Save'),
+      RC('button', { onClick: () => setEditing(false), disabled: busy, className: link }, 'Cancel')),
+    err && RC('div', { className: "text-error mt-1" }, err));
+}
+
 /* EDIT WEIGHT (v24): change a SKU's weight without deleting and re-adding it */
 function SkuWeight({ sku, profile, onSaved }) {
   const [editing, setEditing] = useState(false);
@@ -2079,7 +2134,8 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         RC('h1', { className: "disp text-2xl font-bold tracking-tight leading-none" }, sku?.product_title),
         RC('div', { className: "text-metal text-sm" }, sku?.variant_title),
         RC(SkuCode, { key: 'code' + sku.id, sku, profile, onSaved }),
-        RC(SkuWeight, { key: sku.id, sku, profile, onSaved })),
+        RC(SkuWeight, { key: sku.id, sku, profile, onSaved }),
+        RC(SkuPrice, { key: 'price' + sku.id, sku, profile, onSaved })),
       RC('div', { className: "flex gap-2 flex-wrap justify-end" }, profile.role !== 'viewer' && RC('button', {
         onClick: () => { setReplacing(null); setAddingFor(sku.id); },
         className: "disp text-xs border border-ink bg-ink text-bone px-3 py-2"
@@ -3175,322 +3231,303 @@ function Metric({
 }
 function LandedMargin() {
   const FX = 0.92;
+  const h = React.createElement;
   const [freight, setFreight] = useState(null);
   const [skus, setSkus] = useState([]);
-  const [cogsBySku, setCogsBySku] = useState({});
+  const [cost, setCost] = useState({});
   const [err, setErr] = useState('');
   const [month, setMonth] = useState(null);
-  const [dest, setDest] = useState('Amazon US');
+  const [dest, setDest] = useState('All warehouses');
+  const [brand, setBrand] = useState('All brands');
+  const [search, setSearch] = useState('');
+  const [cur, setCur] = useState('EUR');
   const [seaTarget, setSeaTarget] = useState(70);
   useEffect(() => {
     (async () => {
       try {
-        const [{
-          data: fr
-        }, {
-          data: sk
-        }, {
-          data: cfg
-        }, {
-          data: cogs
-        }] = await Promise.all([fetchAllRows('sku_monthly_freight').then(d => ({ data: d })), withRetry(() => sb.from('skus').select('id,sku_code,product_title,variant_title,retail_price,is_pinned').like('sku_code', 'CG-%')), withRetry(() => sb.from('sku_supplier_configs').select('id,sku_id')), withRetry(() => sb.from('v_config_cogs').select('config_id,total_cogs_eur'))]);
-        // map config -> sku, then per sku take the highest costed config (conservative product COGS)
+        const [fr, sk, cfg, cogs] = await Promise.all([
+          fetchAllRows('sku_monthly_freight'),
+          fetchAllRows('skus', 'id,sku_code,product_title,variant_title,retail_price,retail_price_usd,is_pinned'),
+          fetchAllRows('sku_supplier_configs', 'id,sku_id'),
+          fetchAllRows('v_config_cogs', 'config_id,total_cogs_eur,total_cogs_usd')
+        ]);
+        // per SKU take the highest costed supplier config (conservative product cost)
         const cfgToSku = {};
-        (cfg || []).forEach(c => cfgToSku[c.id] = c.sku_id);
-        const bySkuId = {};
-        (cogs || []).forEach(r => {
+        cfg.forEach(c => cfgToSku[c.id] = c.sku_id);
+        const byId = {};
+        cogs.forEach(r => {
           const sid = cfgToSku[r.config_id];
-          const v = Number(r.total_cogs_eur) || 0;
-          if (sid && v > 0) bySkuId[sid] = Math.max(bySkuId[sid] || 0, v);
+          if (!sid) return;
+          const eur = Number(r.total_cogs_eur) || 0;
+          const usd = Number(r.total_cogs_usd) || eur / FX;
+          const o = byId[sid] || (byId[sid] = { eur: 0, usd: 0 });
+          o.eur = Math.max(o.eur, eur);
+          o.usd = Math.max(o.usd, usd);
         });
-        const bySkuCode = {};
-        (sk || []).forEach(s => {
-          if (bySkuId[s.id] != null) bySkuCode[s.sku_code] = bySkuId[s.id];
-        });
-        setFreight(fr || []);
-        setSkus(sk || []);
-        setCogsBySku(bySkuCode);
-        const months = [...new Set((fr || []).map(f => f.month))].sort().reverse();
-        if (months.length) setMonth(months[0]);
+        setFreight(fr);
+        setSkus(sk);
+        setCost(byId);
+        const ms = [...new Set(fr.map(f => f.month))].sort().reverse();
+        if (ms.length) setMonth(ms[0]);
       } catch (e) {
-        setErr('Could not load freight data — has the freight table been created? Reload in a moment.');
+        setErr('Could not load freight data. Reload in a moment.');
       }
     })();
   }, []);
+
+  const WAREHOUSES = useMemo(() => {
+    const base = ['Fulfilleasy US', 'Amazon US', 'Fiege EU'];
+    const extra = [...new Set((freight || []).map(f => f.destination))].filter(d => !base.includes(d)).sort();
+    return base.concat(extra);
+  }, [freight]);
+  const months = useMemo(() => [...new Set((freight || []).map(f => f.month))].sort().reverse(), [freight]);
   const skuByCode = useMemo(() => {
     const m = {};
-    skus.forEach(s => m[s.sku_code] = s);
+    skus.forEach(s => m[String(s.sku_code).toUpperCase()] = s);
     return m;
   }, [skus]);
-  const months = useMemo(() => [...new Set((freight || []).map(f => f.month))].sort().reverse(), [freight]);
-  const dests = useMemo(() => [...new Set((freight || []).map(f => f.destination))].sort(), [freight]);
+  const brandOf = code => code.indexOf('CG-') === 0 ? 'Concept Global' : code.indexOf('RG-') === 0 ? 'Robust Goods' : 'Other';
 
-  // Reference rates so the what-if works even when the chosen month shipped only one mode.
-  // Per SKU across ALL data, with a global units-weighted fallback.
-  const refRates = useMemo(() => {
-    const per = {};
-    let gAirU = 0,
-      gAirC = 0,
-      gSeaU = 0,
-      gSeaC = 0;
-    (freight || []).forEach(f => {
-      const k = f.master_sku;
-      per[k] = per[k] || {
-        au: 0,
-        ac: 0,
-        su: 0,
-        sc: 0
-      };
-      const au = +f.air_units || 0,
-        ac = +f.air_cost_usd || 0,
-        su = +f.sea_units || 0,
-        sc = +f.sea_cost_usd || 0;
-      per[k].au += au;
-      per[k].ac += ac;
-      per[k].su += su;
-      per[k].sc += sc;
-      gAirU += au;
-      gAirC += ac;
-      gSeaU += su;
-      gSeaC += sc;
+  const conv = usd => cur === 'USD' ? usd : usd * FX;
+  const money = n => (cur === 'USD' ? '$' : '€') + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const big = n => (cur === 'USD' ? '$' : '€') + Math.round(n).toLocaleString('en-US');
+
+  const parts = f => ({
+    au: Number(f.air_units) || 0,
+    ac: Number(f.air_cost_usd) || 0,
+    su: Number(f.sea_units) || 0,
+    sc: Number(f.sea_cost_usd) || 0
+  });
+  const blank = () => ({ au: 0, ac: 0, su: 0, sc: 0 });
+  const add = (a, b) => { a.au += b.au; a.ac += b.ac; a.su += b.su; a.sc += b.sc; return a; };
+  const unitsOf = a => a.au + a.su;
+  const usdOf = a => a.ac + a.sc;
+
+  // freight rows for the chosen brand and search
+  const matched = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (freight || []).filter(f => {
+      const code = String(f.master_sku);
+      if (brand !== 'All brands' && brandOf(code) !== brand) return false;
+      if (!q) return true;
+      const s = skuByCode[code] || {};
+      return [code, s.product_title, s.variant_title].join(' ').toLowerCase().indexOf(q) >= 0;
     });
-    const gAir = gAirU ? gAirC / gAirU : 0,
-      gSea = gSeaU ? gSeaC / gSeaU : 0;
-    const rate = (code, mode) => {
+  }, [freight, brand, search, skuByCode]);
+
+  // fallback per-mode rates for the what-if, across all data
+  const refRates = useMemo(() => {
+    const per = {}, all = blank();
+    (freight || []).forEach(f => {
+      const p = parts(f);
+      add(per[f.master_sku] || (per[f.master_sku] = blank()), p);
+      add(all, p);
+    });
+    return (code, mode) => {
       const p = per[code];
-      if (mode === 'air') return p && p.au ? p.ac / p.au : gAir;
-      return p && p.su ? p.sc / p.su : gSea;
-    };
-    return {
-      rate,
-      gAir,
-      gSea
+      if (mode === 'air') return p && p.au ? p.ac / p.au : (all.au ? all.ac / all.au : 0);
+      return p && p.su ? p.sc / p.su : (all.su ? all.sc / all.su : 0);
     };
   }, [freight]);
+
+  // Carry-forward, same rule as the sheet's monthly rollup tabs:
+  // All warehouses = latest month the SKU shipped anywhere; US = Amazon + Fulfilleasy combined; Fiege on its own.
   const rows = useMemo(() => {
-    if (!freight) return [];
+    if (!freight || !month) return [];
+    const isAll = dest === 'All warehouses';
+    const group = d => isAll ? 'all' : /fiege/i.test(d) ? 'fiege' : 'us';
+    const target = group(dest);
+    const by = {};
+    matched.forEach(f => {
+      if (f.month > month) return;
+      const inGroup = isAll || group(f.destination) === target;
+      const here = isAll || f.destination === dest;
+      if (!inGroup && !here) return;
+      const p = parts(f);
+      const o = by[f.master_sku] || (by[f.master_sku] = { now: blank(), todate: blank(), months: {}, everHere: false });
+      if (here) {
+        o.everHere = true;
+        add(o.todate, p);
+        if (f.month === month) add(o.now, p);
+      }
+      if (inGroup && unitsOf(p) > 0) add(o.months[f.month] || (o.months[f.month] = blank()), p);
+    });
     const t = seaTarget / 100;
-    return freight.filter(f => f.month === month && f.destination === dest).map(f => {
-      const au = Number(f.air_units) || 0,
-        ac = Number(f.air_cost_usd) || 0,
-        su = Number(f.sea_units) || 0,
-        sc = Number(f.sea_cost_usd) || 0;
-      const units = au + su;
-      const blendUsd = units ? (ac + sc) / units : 0;
-      const seaPct = units ? su / units : 0;
-      // observed rate this slice; fall back to the SKU's reference rate (any month) so the what-if still moves
-      const airRate = au ? ac / au : refRates.rate(f.master_sku, 'air');
-      const seaRate = su ? sc / su : refRates.rate(f.master_sku, 'sea');
-      const estimated = !au || !su; // at least one mode is borrowed from reference data
+    return Object.keys(by).filter(code => by[code].everHere).map(code => {
+      const o = by[code];
+      const shipped = unitsOf(o.now) > 0;
+      const rateMonth = shipped ? month : Object.keys(o.months).sort().pop();
+      const basis = shipped ? o.now : (o.months[rateMonth] || blank());
+      const units = unitsOf(basis);
+      const blendUsd = units ? usdOf(basis) / units : 0;
+      const airRate = basis.au ? basis.ac / basis.au : refRates(code, 'air');
+      const seaRate = basis.su ? basis.sc / basis.su : refRates(code, 'sea');
       const targetUsd = airRate * (1 - t) + seaRate * t;
-      const s = skuByCode[f.master_sku] || {};
-      const cogs = cogsBySku[f.master_sku];
-      const retail = Number(s.retail_price) || 0;
-      const freightEur = blendUsd * FX,
-        freightEurT = targetUsd * FX;
-      const landed = (cogs != null ? cogs : 0) + freightEur;
-      const landedT = (cogs != null ? cogs : 0) + freightEurT;
-      const margin = retail > 0 && cogs != null ? (retail - landed) / retail * 100 : null;
-      const marginT = retail > 0 && cogs != null ? (retail - landedT) / retail * 100 : null;
+      const s = skuByCode[code] || {};
+      const c = cost[s.id];
+      const cogs = c && c.eur > 0 ? (cur === 'USD' ? c.usd : c.eur) : null;
+      const eurRrp = Number(s.retail_price) || 0;
+      const retail = cur === 'USD' ? (Number(s.retail_price_usd) || (eurRrp ? eurRrp / FX : 0)) : eurRrp;
+      const freightUnit = conv(blendUsd);
+      const landed = (cogs || 0) + freightUnit;
+      const landedT = (cogs || 0) + conv(targetUsd);
+      const ok = retail > 0 && cogs != null;
       return {
-        code: f.master_sku,
-        title: s.product_title,
-        variant: s.variant_title,
-        pinned: s.is_pinned,
-        units,
-        seaPct,
-        blendUsd,
-        freightEur,
-        cogs,
-        retail,
-        landed,
-        margin,
-        marginT,
-        freightEurT,
-        landedT,
-        estimated
+        code, title: s.product_title, variant: s.variant_title, pinned: s.is_pinned, brand: brandOf(code),
+        rateMonth, carried: !shipped,
+        units: unitsOf(o.now), freight: conv(usdOf(o.now)),
+        unitsToDate: unitsOf(o.todate), freightToDate: conv(usdOf(o.todate)),
+        seaPct: units ? basis.su / units : 0,
+        freightUnit, cogs, retail, landed,
+        margin: ok ? (retail - landed) / retail * 100 : null,
+        marginT: ok ? (retail - landedT) / retail * 100 : null,
+        estimated: !basis.au || !basis.su
       };
-    }).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.units - a.units);
-  }, [freight, month, dest, seaTarget, skuByCode, cogsBySku, refRates]);
+    }).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.units - a.units || b.unitsToDate - a.unitsToDate);
+  }, [freight, matched, month, dest, seaTarget, skuByCode, cost, refRates, cur]);
+
+  // actual shipments only, per warehouse (never carried rates)
+  const byWh = useMemo(() => {
+    const mk = () => ({ now: blank(), todate: blank() });
+    const m = {}, total = mk();
+    WAREHOUSES.forEach(w => m[w] = mk());
+    matched.forEach(f => {
+      if (!month || f.month > month) return;
+      const p = parts(f);
+      [m[f.destination], total].forEach(o => {
+        if (!o) return;
+        add(o.todate, p);
+        if (f.month === month) add(o.now, p);
+      });
+    });
+    return { m, total };
+  }, [matched, month, WAREHOUSES]);
+
   const head = useMemo(() => {
-    const tot = rows.reduce((a, r) => a + r.units, 0);
-    const seaU = rows.reduce((a, r) => a + r.seaPct * r.units, 0);
-    const wFreight = tot ? rows.reduce((a, r) => a + r.freightEur * r.units, 0) / tot : 0;
+    const sel = dest === 'All warehouses' ? byWh.total : (byWh.m[dest] || { now: blank(), todate: blank() });
+    const u = unitsOf(sel.now);
     const withM = rows.filter(r => r.margin != null);
-    const avgM = withM.length ? withM.reduce((a, r) => a + r.margin, 0) / withM.length : null;
-    const avgMT = withM.length ? withM.reduce((a, r) => a + r.marginT, 0) / withM.length : null;
     return {
-      tot,
-      seaPct: tot ? seaU / tot * 100 : 0,
-      wFreight,
-      avgM,
-      avgMT
+      sel, units: u,
+      seaPct: u ? sel.now.su / u * 100 : null,
+      perUnit: u ? conv(usdOf(sel.now)) / u : null,
+      avgM: withM.length ? withM.reduce((a, r) => a + r.margin, 0) / withM.length : null,
+      avgMT: withM.length ? withM.reduce((a, r) => a + r.marginT, 0) / withM.length : null
     };
-  }, [rows]);
-  const fmtMonth = m => m ? new Date(m).toLocaleDateString('en-GB', {
-    month: 'long',
-    year: 'numeric'
-  }) : '';
-  return /*#__PURE__*/React.createElement("div", {
-    className: "flex-1 overflow-auto bg-bone"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "max-w-6xl mx-auto px-6 py-8 w-full"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "flex items-end justify-between mb-6 flex-wrap gap-4"
-  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-    className: "text-[10px] disp font-bold tracking-widest text-metal mb-1"
-  }, "Concept Global · shipping to warehouse"), /*#__PURE__*/React.createElement("h1", {
-    className: "disp text-4xl font-bold tracking-tight leading-none"
-  }, "Landed margin")), /*#__PURE__*/React.createElement("div", {
-    className: "flex gap-2 items-center"
-  }, /*#__PURE__*/React.createElement("select", {
-    value: month || '',
-    onChange: e => setMonth(e.target.value),
-    className: "border border-line bg-white px-3 py-2 disp text-sm"
-  }, months.map(m => /*#__PURE__*/React.createElement("option", {
-    key: m,
-    value: m
-  }, fmtMonth(m)))), /*#__PURE__*/React.createElement("div", {
-    className: "flex border border-ink"
-  }, dests.map(d => /*#__PURE__*/React.createElement("button", {
-    key: d,
-    onClick: () => setDest(d),
-    className: "disp text-xs font-semibold px-4 py-2 " + (d === dest ? "bg-ink text-bone" : "bg-white text-ink")
-  }, d))), /*#__PURE__*/React.createElement(ExportButton, {
-    label: "Download CSV",
-    title: "Download this month's landed margin table",
-    run: () => {
-      const n2 = v => (v === null || v === undefined) ? '' : Number(v).toFixed(2);
-      const cols = [
-        { label: 'month',            get: r => fmtMonth(month) },
-        { label: 'destination',      get: r => dest },
-        { label: 'sku_code',         get: r => r.code },
-        { label: 'product',          get: r => r.title },
-        { label: 'variant',          get: r => r.variant },
-        { label: 'units_shipped',    get: r => Math.round(r.units) },
-        { label: 'sea_pct',          get: r => Math.round(r.seaPct * 100) },
-        { label: 'product_cogs_eur', get: r => n2(r.cogs) },
-        { label: 'freight_eur',      get: r => n2(r.freightEur) },
-        { label: 'landed_eur',       get: r => n2(r.landed) },
-        { label: 'retail_eur',       get: r => n2(r.retail) },
-        { label: 'landed_margin_pct',get: r => r.margin === null ? '' : n2(r.margin) },
-        { label: 'modelled_sea_target_pct', get: r => seaTarget },
-        { label: 'margin_at_target_pct',    get: r => r.marginT === null ? '' : n2(r.marginT) },
-        { label: 'rate_estimated',   get: r => r.estimated ? 'yes' : 'no' }
-      ];
-      downloadCSV('landed-margin-{date}.csv', cols, rows);
-      return rows.length;
-    }
-  }))), err && /*#__PURE__*/React.createElement("div", {
-    className: "text-error text-sm mb-4"
-  }, err), !freight && /*#__PURE__*/React.createElement("div", {
-    className: "text-metal disp py-10 text-center"
-  }, "Loading freight…"), freight && rows.length === 0 && /*#__PURE__*/React.createElement("div", {
-    className: "text-metal disp py-10 text-center"
-  }, "No freight recorded for ", fmtMonth(month), " · ", dest, "."), rows.length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-2 md:grid-cols-4 gap-4 mb-6"
-  }, /*#__PURE__*/React.createElement(Tile, {
-    label: "Units shipped",
-    value: Math.round(head.tot).toLocaleString(),
-    sub: dest,
-    bg: "#1f2937"
-  }), /*#__PURE__*/React.createElement(Tile, {
-    label: "Air / Sea mix",
-    value: Math.round(100 - head.seaPct) + ' / ' + Math.round(head.seaPct),
-    sub: "by units",
-    bg: head.seaPct >= 60 ? '#648953' : head.seaPct >= 40 ? '#ffb84d' : '#f73e3c'
-  }), /*#__PURE__*/React.createElement(Tile, {
-    label: "Avg freight / unit",
-    value: EUR(head.wFreight),
-    sub: "blended, this month",
-    bg: "#4a5c66"
-  }), /*#__PURE__*/React.createElement(Tile, {
-    label: "Avg margin → at " + seaTarget + "% sea",
-    value: head.avgM != null ? head.avgM.toFixed(0) + '% → ' + head.avgMT.toFixed(0) + '%' : '—',
-    sub: "mean across SKUs",
-    bg: head.avgMT != null && head.avgMT >= 50 ? '#648953' : '#aa1a1a'
-  })), /*#__PURE__*/React.createElement("div", {
-    className: "bg-white border border-line px-5 py-4 mb-6 flex items-center gap-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "disp text-xs text-metal whitespace-nowrap"
-  }, "What-if: sea share"), /*#__PURE__*/React.createElement("input", {
-    type: "range",
-    min: "0",
-    max: "100",
-    value: seaTarget,
-    onChange: e => setSeaTarget(Number(e.target.value)),
-    className: "flex-1 accent-olive"
-  }), /*#__PURE__*/React.createElement("div", {
-    className: "disp font-bold w-12 text-right num"
-  }, seaTarget, "%")), /*#__PURE__*/React.createElement("table", {
-    className: "w-full text-sm border border-line bg-white"
-  }, /*#__PURE__*/React.createElement("thead", {
-    className: "bg-imgbg disp text-[11px] text-metal"
-  }, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", {
-    className: "text-left px-3 py-2"
-  }, "Product"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Units"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Sea %"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Product COGS"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Freight/unit"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Landed"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Retail"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "Margin"), /*#__PURE__*/React.createElement("th", {
-    className: "text-right px-3 py-2"
-  }, "@ ", seaTarget, "% sea"))), /*#__PURE__*/React.createElement("tbody", null, rows.map(r => /*#__PURE__*/React.createElement("tr", {
-    key: r.code,
-    className: "border-t border-line"
-  }, /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "disp font-semibold flex items-center gap-2"
-  }, r.title || r.code, r.pinned && /*#__PURE__*/React.createElement("span", {
-    className: "text-[10px] text-slateblue"
-  }, "★")), /*#__PURE__*/React.createElement("div", {
-    className: "text-metal text-xs"
-  }, r.variant, " · ", r.code)), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right"
-  }, Math.round(r.units).toLocaleString()), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right",
-    style: {
-      color: r.seaPct >= 0.6 ? '#648953' : r.seaPct >= 0.4 ? '#8a8e91' : '#aa1a1a'
-    }
-  }, Math.round(r.seaPct * 100), "%"), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right"
-  }, r.cogs != null ? EUR(r.cogs) : '—'), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right"
-  }, EUR(r.freightEur)), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right font-semibold"
-  }, r.cogs != null ? EUR(r.landed) : '—'), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right text-metal"
-  }, r.retail > 0 ? EUR(r.retail) : '—'), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right font-bold",
-    style: {
-      color: r.margin == null ? '#8a8e91' : r.margin >= 50 ? '#648953' : r.margin >= 25 ? '#0a0c10' : '#f73e3c'
-    }
-  }, r.margin != null ? r.margin.toFixed(0) + '%' : '—'), /*#__PURE__*/React.createElement("td", {
-    className: "px-3 py-2 num text-right",
-    style: {
-      color: r.marginT == null ? '#8a8e91' : r.marginT > r.margin ? '#648953' : '#0a0c10'
-    }
-  }, r.marginT != null ? r.marginT.toFixed(0) + '%' : '—', r.marginT != null && r.margin != null && /*#__PURE__*/React.createElement("span", {
-    className: "text-[10px] ml-1"
-  }, r.marginT > r.margin ? '▲' : '', (r.marginT - r.margin).toFixed(0)), r.estimated && /*#__PURE__*/React.createElement("span", {
-    className: "text-[9px] text-metal ml-1",
-    title: "sea rate borrowed from this SKU's other months"
-  }, "est")))))), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs text-metal mt-3"
-  }, "Freight converted at ", FX, " USD→EUR. Product COGS = highest costed supplier config per SKU. \"@ ", seaTarget, "% sea\" recomputes freight at that air/sea mix using this month's per-mode rates — the margin headroom the freight shift unlocks. Rows marked ", /*#__PURE__*/React.createElement("span", {
-    className: "text-metal"
-  }, "est"), " borrow the missing mode's rate from that SKU's other months (e.g. modelling sea for an all-air month), so the what-if still reflects real observed sea economics."))));
+  }, [byWh, rows, dest, cur]);
+
+  const fmtMonth = m => m ? new Date(m).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }) : '';
+  const shortMonth = m => m ? new Date(m).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }) : '';
+  const firstMonth = months.length ? months[months.length - 1] : null;
+  const period = shortMonth(firstMonth) + ' to ' + shortMonth(month);
+
+  const toggle = (options, value, set, labels) => h('div', { className: 'flex border border-ink' },
+    options.map(o => h('button', {
+      key: o, onClick: () => set(o),
+      className: 'disp text-xs font-semibold px-4 py-2 ' + (o === value ? 'bg-ink text-bone' : 'bg-white text-ink')
+    }, labels ? labels[o] : o)));
+  const th = (label, left, title) => h('th', { key: label, title, className: (left ? 'text-left' : 'text-right') + ' px-3 py-2' }, label);
+  const td = (content, extra, style) => h('td', { className: 'px-3 py-2 num text-right ' + (extra || ''), style }, content);
+
+  const exportRows = () => {
+    const n2 = v => (v === null || v === undefined) ? '' : Number(v).toFixed(2);
+    const cols = [
+      { label: 'month', get: r => fmtMonth(month) },
+      { label: 'warehouse', get: r => dest },
+      { label: 'currency', get: r => cur },
+      { label: 'brand', get: r => r.brand },
+      { label: 'sku_code', get: r => r.code },
+      { label: 'product', get: r => r.title },
+      { label: 'variant', get: r => r.variant },
+      { label: 'units_shipped_in_month', get: r => Math.round(r.units) },
+      { label: 'freight_total_in_month', get: r => n2(r.freight) },
+      { label: 'units_shipped_to_date', get: r => Math.round(r.unitsToDate) },
+      { label: 'freight_total_to_date', get: r => n2(r.freightToDate) },
+      { label: 'rate_from_month', get: r => fmtMonth(r.rateMonth) },
+      { label: 'sea_pct', get: r => Math.round(r.seaPct * 100) },
+      { label: 'product_cost', get: r => n2(r.cogs) },
+      { label: 'freight_per_unit', get: r => n2(r.freightUnit) },
+      { label: 'landed', get: r => n2(r.landed) },
+      { label: 'retail', get: r => n2(r.retail) },
+      { label: 'landed_margin_pct', get: r => n2(r.margin) },
+      { label: 'modelled_sea_target_pct', get: r => seaTarget },
+      { label: 'margin_at_target_pct', get: r => n2(r.marginT) }
+    ];
+    downloadCSV('landed-margin-{date}.csv', cols, rows);
+    return rows.length;
+  };
+
+  const whRow = (name, o, strong) => h('tr', {
+    key: name,
+    className: 'border-t border-line ' + (strong ? 'font-bold bg-imgbg' : name === dest ? 'font-semibold' : '')
+  },
+    h('td', { className: 'px-3 py-2 disp' }, name),
+    td(Math.round(unitsOf(o.now)).toLocaleString()),
+    td(money(conv(usdOf(o.now)))),
+    td(Math.round(unitsOf(o.todate)).toLocaleString()),
+    td(money(conv(usdOf(o.todate)))));
+
+  return h('div', { className: 'flex-1 overflow-auto bg-bone' }, h('div', { className: 'max-w-6xl mx-auto px-6 py-8 w-full' },
+    h('div', { className: 'flex items-end justify-between mb-4 flex-wrap gap-4' },
+      h('div', null,
+        h('div', { className: 'text-[10px] disp font-bold tracking-widest text-metal mb-1' }, 'Shipping to warehouse'),
+        h('h1', { className: 'disp text-4xl font-bold tracking-tight leading-none' }, 'Landed margin')),
+      h('div', { className: 'flex gap-2 items-center flex-wrap' },
+        h('select', { value: month || '', onChange: e => setMonth(e.target.value), className: 'border border-line bg-white px-3 py-2 disp text-sm' },
+          months.map(m => h('option', { key: m, value: m }, fmtMonth(m)))),
+        toggle(['USD', 'EUR'], cur, setCur, { USD: '$', EUR: '€' }),
+        h(ExportButton, { label: 'Download CSV', title: 'Download the table as shown', run: exportRows }))),
+    h('div', { className: 'flex gap-2 items-center flex-wrap mb-6' },
+      toggle(['All warehouses'].concat(WAREHOUSES), dest, setDest),
+      h('select', { value: brand, onChange: e => setBrand(e.target.value), className: 'border border-line bg-white px-3 py-2 disp text-sm' },
+        ['All brands', 'Concept Global', 'Robust Goods'].map(b => h('option', { key: b, value: b }, b))),
+      h('input', { type: 'search', value: search, onChange: e => setSearch(e.target.value), placeholder: 'Search SKU or product', className: 'border border-line bg-white px-3 py-2 text-sm flex-1 min-w-[180px]' })),
+    err && h('div', { className: 'text-error text-sm mb-4' }, err),
+    !freight && h('div', { className: 'text-metal disp py-10 text-center' }, 'Loading freight…'),
+    freight && rows.length === 0 && h('div', { className: 'text-metal disp py-10 text-center' },
+      brand === 'Robust Goods' && !(freight || []).some(f => brandOf(String(f.master_sku)) === 'Robust Goods')
+        ? 'No Robust Goods freight is coming through from the sheet yet.'
+        : 'Nothing matches up to ' + fmtMonth(month) + ' for ' + dest + '.'),
+    rows.length > 0 && h(React.Fragment, null,
+      h('div', { className: 'grid grid-cols-2 md:grid-cols-3 gap-4 mb-6' },
+        h(Tile, { label: 'Freight, ' + shortMonth(month), value: big(conv(usdOf(head.sel.now))), sub: Math.round(head.units).toLocaleString() + ' units · ' + dest, bg: '#1f2937' }),
+        h(Tile, { label: 'Total freight to date', value: big(conv(usdOf(head.sel.todate))), sub: period + ' · ' + dest, bg: '#1f2937' }),
+        h(Tile, { label: 'Avg freight / unit', value: head.perUnit != null ? money(head.perUnit) : '—', sub: 'shipments in ' + shortMonth(month), bg: '#4a5c66' }),
+        h(Tile, { label: 'Air / Sea mix', value: head.seaPct != null ? Math.round(100 - head.seaPct) + ' / ' + Math.round(head.seaPct) : '—', sub: 'by units, ' + shortMonth(month) + ' only', bg: head.seaPct == null ? '#8a8e91' : head.seaPct >= 60 ? '#648953' : head.seaPct >= 40 ? '#ffb84d' : '#f73e3c' }),
+        h(Tile, { label: 'Avg margin → at ' + seaTarget + '% sea', value: head.avgM != null ? head.avgM.toFixed(0) + '% → ' + head.avgMT.toFixed(0) + '%' : '—', sub: 'mean across SKUs, incl. carried rates', bg: head.avgMT != null && head.avgMT >= 50 ? '#648953' : '#aa1a1a' })),
+      h('table', { className: 'w-full text-sm border border-line bg-white mb-6' },
+        h('thead', { className: 'bg-imgbg disp text-[11px] text-metal' }, h('tr', null,
+          th('Warehouse', true), th('Units, ' + shortMonth(month)), th('Freight, ' + shortMonth(month)), th('Units to date'), th('Freight to date'))),
+        h('tbody', null, WAREHOUSES.map(w => whRow(w, byWh.m[w])), whRow('Total, all warehouses', byWh.total, true))),
+      h('div', { className: 'bg-white border border-line px-5 py-4 mb-6 flex items-center gap-4' },
+        h('div', { className: 'disp text-xs text-metal whitespace-nowrap' }, 'What-if: sea share'),
+        h('input', { type: 'range', min: '0', max: '100', value: seaTarget, onChange: e => setSeaTarget(Number(e.target.value)), className: 'flex-1 accent-olive' }),
+        h('div', { className: 'disp font-bold w-12 text-right num' }, seaTarget, '%')),
+      h('div', { className: 'overflow-x-auto' }, h('table', { className: 'w-full text-sm border border-line bg-white' },
+        h('thead', { className: 'bg-imgbg disp text-[11px] text-metal' }, h('tr', null,
+          th('Product', true), th('Units'), th('Freight total'), th('To date'),
+          th('Sea %', false, 'Share of units sent by sea in the month the rate comes from'),
+          th('Product cost'), th('Freight/unit'), th('Landed'), th('Retail'), th('Margin'), th('@ ' + seaTarget + '% sea'))),
+        h('tbody', null, rows.map(r => h('tr', { key: r.code, className: 'border-t border-line' },
+          h('td', { className: 'px-3 py-2' },
+            h('div', { className: 'disp font-semibold flex items-center gap-2' }, r.title || r.code, r.pinned && h('span', { className: 'text-[10px] text-slateblue' }, '★')),
+            h('div', { className: 'text-metal text-xs' }, r.variant ? r.variant + ' · ' : '', r.code)),
+          td(Math.round(r.units).toLocaleString()),
+          td(money(r.freight)),
+          td(money(r.freightToDate), 'text-metal'),
+          td(Math.round(r.seaPct * 100) + '%', '', { color: r.seaPct >= 0.6 ? '#648953' : r.seaPct >= 0.4 ? '#8a8e91' : '#aa1a1a' }),
+          td(r.cogs != null ? money(r.cogs) : '—'),
+          td(h(React.Fragment, null, money(r.freightUnit), r.carried && h('div', { className: 'text-[10px] text-slateblue' }, r.rateMonth === month ? 'US rate' : 'from ' + shortMonth(r.rateMonth)))),
+          td(r.cogs != null ? money(r.landed) : '—', 'font-semibold'),
+          td(r.retail > 0 ? money(r.retail) : '—', 'text-metal'),
+          td(r.margin != null ? r.margin.toFixed(0) + '%' : '—', 'font-bold', { color: r.margin == null ? '#8a8e91' : r.margin >= 50 ? '#648953' : r.margin >= 25 ? '#0a0c10' : '#f73e3c' }),
+          td(h(React.Fragment, null, r.marginT != null ? r.marginT.toFixed(0) + '%' : '—', r.estimated && r.marginT != null && h('span', { className: 'text-[9px] text-metal ml-1', title: "one mode's rate borrowed from this SKU's other months" }, 'est')))
+        ))))),
+      h('div', { className: 'text-xs text-metal mt-3' },
+        'Months are invoice months. A SKU with no shipment in ' + fmtMonth(month) + ' keeps its latest rate, marked "from <month>", using the same rule as the sheet rollups (Amazon US and Fulfilleasy US combined, Fiege separate). Sea % is for the month the rate comes from. Totals count actual shipments only. ' + (cur === 'USD' ? 'USD figures use the USD retail price.' : 'Freight converted at ' + FX + ' USD→EUR.') + ' Product cost = highest costed supplier. "US rate": nothing went to this warehouse that month, but the other US warehouse received it. "est": the what-if borrows a missing air or sea rate from other months.'))
+  ));
 }
+
 function Insights({
   skus,
   configsBySku,
