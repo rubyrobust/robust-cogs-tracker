@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v36 · edit retail prices</div>
+<div id="verbadge">v37 · PO PDF</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -5937,6 +5937,66 @@ const PO_LOG_FIELDS = { status: 'status', deposit_mode: 'payment terms', deposit
 const poLogVal = (k, v) => v == null || v === '' ? '—' : k === 'status' ? (PO_STATUS_LABEL[v] || v) : k === 'unit_cost' ? poUnit(v) : (k === 'deposit_amount' || k === 'balance_amount') ? poMoney2(v)
   : k === 'submitted_at' ? 'yes' : /_on$|_date$/.test(k) ? poDate(v) : String(v).length > 40 ? String(v).slice(0, 40) + '…' : String(v);
 
+/* PO PDF (v37): a clean, supplier-facing PO in a new tab, ready to Save as PDF. No internal notes, flags or agreed prices. */
+const PO_BRAND_NAME = { CG: 'Concept Global', RG: 'Robust Goods' };
+async function poOpenPdf(po, lines, names) {
+  const w = window.open('', '_blank');
+  if (!w) { window.alert('Your browser blocked the new tab. Allow pop-ups for this site and try again.'); return; }
+  w.document.write('<p style="font-family:sans-serif;padding:24px">Preparing ' + po.po_number + '…</p>');
+  let sup = {};
+  try { const { data } = await sb.from('suppliers').select('name,contact_name,contact_email,country').eq('id', po.supplier_id).maybeSingle(); sup = data || {}; } catch (e) {}
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const cur = po.currency || 'USD';
+  const money = n => cur + ' ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const unit = n => cur + ' ' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  const day = d => d ? new Date(String(d).slice(0, 10) + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+  const skus = lines.filter(l => l.line_type !== 'charge');
+  const charges = lines.filter(l => l.line_type === 'charge');
+  const goods = skus.reduce((s, l) => s + l.qty * Number(l.unit_cost), 0);
+  const other = charges.reduce((s, l) => s + l.qty * Number(l.unit_cost), 0);
+  const total = goods + other;
+  const units = skus.reduce((s, l) => s + l.qty, 0);
+  const deposit = po.deposit_amount != null ? Number(po.deposit_amount) : po.deposit_mode === 'amount' ? 0 : Math.round(total * (Number(po.deposit_pct) || 0)) / 100;
+  const balance = po.balance_amount != null ? Number(po.balance_amount) : total - deposit;
+  const depLabel = po.deposit_mode === 'amount' ? 'Deposit' : 'Deposit (' + (po.deposit_pct != null ? Number(po.deposit_pct) : 0) + '%)';
+  const brand = PO_BRAND_NAME[po.brand] || po.brand || '';
+  const row = (a, b) => b ? '<tr><td class="k">' + a + '</td><td>' + b + '</td></tr>' : '';
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + esc(po.po_number) + '</title><style>'
+    + '@page{size:A4;margin:14mm}*{box-sizing:border-box}body{font-family:Helvetica,Arial,sans-serif;color:#111;font-size:11pt;margin:0;padding:24px;max-width:820px}'
+    + 'h1{font-size:22pt;margin:0;letter-spacing:.5px}.top{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #111;padding-bottom:12px;margin-bottom:16px}'
+    + '.no{text-align:right}.no b{font-size:14pt}.muted{color:#555}.grid{display:flex;gap:24px;margin-bottom:16px}.grid>div{flex:1}'
+    + 'h2{font-size:9pt;text-transform:uppercase;letter-spacing:1px;color:#555;margin:0 0 4px}table{border-collapse:collapse;width:100%}'
+    + '.info td{padding:2px 0;vertical-align:top}.info td.k{color:#555;width:42%}'
+    + '.lines th{background:#f1ede6;text-align:left;font-size:9pt;text-transform:uppercase;letter-spacing:.5px;padding:6px 8px}.lines td{padding:6px 8px;border-bottom:1px solid #ddd}.lines th.r{text-align:right}'
+    + '.r{text-align:right;white-space:nowrap}.tot td{border:none;padding:4px 8px}.tot .big td{font-weight:bold;font-size:12pt;border-top:2px solid #111}'
+    + '.terms{margin-top:16px;padding:10px 12px;background:#f7f5f1}.foot{margin-top:24px;font-size:9pt;color:#555}'
+    + '.bar{margin-bottom:16px}.bar button{font:inherit;padding:6px 14px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}'
+    + '@media print{.bar{display:none}body{padding:0}}</style></head><body>'
+    + '<div class="bar"><button onclick="window.print()">Save as PDF / Print</button> <span class="muted">In the print window choose "Save as PDF".</span></div>'
+    + '<div class="top"><div><h1>PURCHASE ORDER</h1><div class="muted">' + esc(brand) + (brand ? ' · ' : '') + 'Robust Brands</div></div>'
+    + '<div class="no"><b>' + esc(po.po_number) + '</b><br><span class="muted">Date: ' + day(po.order_date) + '</span></div></div>'
+    + '<div class="grid"><div><h2>Supplier</h2><table class="info">'
+    + row('Name', esc(sup.name || po.supplier_name)) + row('Contact', esc(sup.contact_name)) + row('Email', esc(sup.contact_email)) + row('Supplier ref', esc(po.supplier_ref))
+    + '</table></div><div><h2>Order</h2><table class="info">'
+    + row('Deliver to', esc(po.destination_name) + (po.destination_code && po.destination_code !== po.destination_name ? ' (' + esc(po.destination_code) + ')' : ''))
+    + row('Ready date', po.expected_ready_date ? day(po.expected_ready_date) : '')
+    + row('Currency', esc(cur)) + row('Raised by', esc(po.created_by_name))
+    + row('Approved by', po.approved_at ? esc(names[po.approved_by] || '') + (names[po.approved_by] ? ', ' : '') + day(po.approved_at) : '')
+    + '</table></div></div>'
+    + '<table class="lines"><thead><tr><th>#</th><th>SKU</th><th>Description</th><th class="r">Qty</th><th class="r">Unit price</th><th class="r">Amount</th></tr></thead><tbody>'
+    + skus.map((l, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(l.sku_code) + '</td><td>' + esc(l.description) + '</td><td class="r">' + Number(l.qty).toLocaleString('en-US') + '</td><td class="r">' + unit(l.unit_cost) + '</td><td class="r">' + money(l.qty * Number(l.unit_cost)) + '</td></tr>').join('')
+    + charges.map(l => '<tr><td></td><td>' + esc(l.charge_category || 'Charge') + '</td><td>' + esc(l.description) + '</td><td class="r">' + Number(l.qty).toLocaleString('en-US') + '</td><td class="r">' + unit(l.unit_cost) + '</td><td class="r">' + money(l.qty * Number(l.unit_cost)) + '</td></tr>').join('')
+    + '</tbody></table>'
+    + '<table class="tot" style="width:auto;margin-left:auto;margin-top:8px">'
+    + '<tr><td class="muted">Total units</td><td class="r">' + units.toLocaleString('en-US') + '</td></tr>'
+    + (charges.length ? '<tr><td class="muted">Goods</td><td class="r">' + money(goods) + '</td></tr><tr><td class="muted">Other charges</td><td class="r">' + money(other) + '</td></tr>' : '')
+    + '<tr class="big"><td>Total</td><td class="r">' + money(total) + '</td></tr></table>'
+    + '<div class="terms"><h2>Payment terms</h2>' + depLabel + ': <b>' + money(deposit) + '</b> &nbsp;·&nbsp; Balance: <b>' + money(balance) + '</b></div>'
+    + '<div class="foot">Please quote ' + esc(po.po_number) + ' on your invoice, packing list and carton labels.</div>'
+    + '<script>setTimeout(function(){window.print()},400)<\/script></body></html>';
+  w.document.open(); w.document.write(html); w.document.close();
+}
+
 function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
   const canApprove = !!profile.can_approve;
   const ref = refData || { suppliers: [], locations: [], skus: [], skuByCode: {}, agreed: [], lastPrices: {}, supplierSkus: {} };
@@ -6166,6 +6226,7 @@ function PoDetail({ id, profile, refData, onBack, onOpen, onReplace }) {
         isDraft && !po.submitted_at && RC('button', { onClick: submitForApproval, disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, "Submit for approval"),
         isDraft && canApprove && RC('button', { onClick: () => setStatus('approved'), disabled: busy, className: btn + "bg-success text-white" }, "Approve"),
         isDraft && !canApprove && po.submitted_at && RC('span', { className: "text-sm text-metal self-center" }, "Waiting for an approver"),
+        !isDraft && !isCancelled && RC('button', { onClick: () => poOpenPdf(po, lines, names), className: btn + "border border-ink bg-white", title: 'Open a clean PO to save as PDF and send to the supplier' }, '📄 PO PDF'),
         next && RC('button', { onClick: () => setStatus(next), disabled: busy, className: btn + "bg-ink text-bone hover:bg-navy" }, 'Mark as ' + PO_STATUS_LABEL[next].toLowerCase()),
         !isDraft && !isCancelled && prev && (prev !== 'draft' || canApprove) && RC('button', { onClick: undo, disabled: busy, className: btn + "border border-line bg-white", title: 'Clicked by mistake? Go back one step.' }, '↶ Back to ' + PO_STATUS_LABEL[prev].toLowerCase()),
         !isCancelled && RC('button', { onClick: startReplace, disabled: busy, className: btn + "border border-line bg-white" }, "Replace PO"),
