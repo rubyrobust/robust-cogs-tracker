@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v41 · stock value + stranded check</div>
+<div id="verbadge">v42 · stock inserts + stranded alert</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -6421,7 +6421,7 @@ async function invOpenFile(path) {
 const invSafeName = n => String(n || 'invoice').replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
 
 /* ============================================================
-   STOCK (v41): stock by warehouse + PO pipeline by stage.
+   STOCK (v42): stock by warehouse + PO pipeline by stage.
    Feeds: Warehance (FE), Amazon, Shopify (Fiege), QLS, EcommOps sheet,
    or a file upload. Each warehouse uses its own feed, or the newest file upload.
    ============================================================ */
@@ -6547,7 +6547,7 @@ function StockUpload({ locs, onClose, onDone }) {
         RC('button', { onClick: save, disabled: busy || !out.length, className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy disabled:opacity-40" }, busy ? 'Loading…' : 'Load stock'))));
 }
 
-function StockMatch({ items, skus, onDone }) {
+function StockMatch({ items, skus, inserts, onDone }) {
   const [pick, setPick] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
@@ -6562,9 +6562,25 @@ function StockMatch({ items, skus, onDone }) {
     if (error) { setMsg({ tone: 'error', text: poErr(error) }); return; }
     onDone(it.ext_sku + ' now counts as ' + real + ' in every warehouse.');
   };
-  if (!items.length) return RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal mb-4" }, "Every warehouse SKU matches a master SKU.");
-  return RC('div', { className: "bg-white border border-line mb-4" },
-    RC('div', { className: "px-4 py-3 border-b border-line text-sm" }, RC('b', null, items.length + ' warehouse SKUs'), ' are not in the master SKU list, so they are not counted above. Match each one to its master SKU once and it is remembered for every warehouse and every feed.'),
+  const markInsert = async it => {
+    setBusy(it.key);
+    const { error } = await sb.from('stock_inserts').insert({ ext_sku: it.ext_sku });
+    setBusy(null);
+    if (error) { setMsg({ tone: 'error', text: poErr(error) }); return; }
+    onDone(it.ext_sku + ' is now marked as an insert / packaging item, so it no longer counts as stranded.');
+  };
+  const unmark = async x => {
+    const { error } = await sb.from('stock_inserts').delete().eq('id', x.id);
+    if (error) { setMsg({ tone: 'error', text: poErr(error) }); return; }
+    onDone(x.ext_sku + ' counts as a product again.');
+  };
+  const insertList = (inserts || []).length > 0 && RC('div', { className: "bg-white border border-line mb-4 px-4 py-3 text-sm" },
+    RC('div', { className: "disp text-[11px] text-metal uppercase tracking-wide mb-1" }, 'Inserts & packaging (not counted as stock)'),
+    RC('div', { className: "flex flex-wrap gap-2" }, inserts.map(x => RC('span', { key: x.id, className: "border border-line px-2 py-1 text-xs" }, x.ext_sku,
+      RC('button', { onClick: () => unmark(x), className: "ml-2 text-metal underline", title: 'Count it as a product again' }, 'undo')))));
+  if (!items.length) return RC('div', null, RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal mb-4" }, "Every warehouse SKU matches a master SKU or is marked as an insert."), insertList);
+  return RC('div', null, RC('div', { className: "bg-white border border-line mb-4" },
+    RC('div', { className: "px-4 py-3 border-b border-line text-sm" }, RC('b', null, items.length + ' warehouse SKUs'), ' are not in the master SKU list, so they are not counted above. Match each one to its master SKU once and it is remembered for every warehouse and every feed. Thank-you cards, sleeves and other packaging: mark them as an insert.'),
     msg && RC('div', { className: "text-sm px-4 py-2 " + (msg.tone === 'error' ? 'bg-error/10 text-error' : 'bg-success/10 text-success') }, msg.text),
     RC('datalist', { id: 'stock-sku-list' }, codes.map(c => RC('option', { key: c, value: c }))),
     RC('table', { className: "w-full text-sm" },
@@ -6575,7 +6591,9 @@ function StockMatch({ items, skus, onDone }) {
         RC('td', { className: "px-3 py-2" }, it.loc_name),
         RC('td', { className: "px-3 py-2 num text-right" }, Number(it.on_hand).toLocaleString('en-US')),
         RC('td', { className: "px-3 py-2" }, RC('input', { list: 'stock-sku-list', value: pick[it.key] || '', onChange: e => setPick({ ...pick, [it.key]: e.target.value }), placeholder: 'Type to search', className: poInput + " w-56" })),
-        RC('td', { className: "px-3 py-2 text-right" }, RC('button', { onClick: () => save(it), disabled: busy === it.key, className: "disp text-xs font-semibold bg-ink text-bone px-3 py-1.5 disabled:opacity-40" }, 'Match')))))));
+        RC('td', { className: "px-3 py-2 text-right whitespace-nowrap" },
+          RC('button', { onClick: () => save(it), disabled: busy === it.key, className: "disp text-xs font-semibold bg-ink text-bone px-3 py-1.5 disabled:opacity-40" }, 'Match'),
+          RC('button', { onClick: () => markInsert(it), disabled: busy === it.key, className: "disp text-xs font-semibold border border-line px-3 py-1.5 ml-1 disabled:opacity-40", title: 'Thank-you cards, sleeves, sizing tools…' }, 'Insert / packaging'))))))), insertList);
 }
 
 function StockStranded({ items, locName, onMatch }) {
@@ -6614,7 +6632,7 @@ function Stock({ onOpenPo }) {
 
   const load = useCallback(async () => {
     try {
-      const [skus, locs, stock, pipe, sales, runs, costs, listings, stranded] = await Promise.all([
+      const [skus, locs, stock, pipe, sales, runs, costs, listings, stranded, inserts] = await Promise.all([
         fetchAllRows('skus', 'id,sku_code,product_title,variant_title,status,category,retail_price_usd'),
         sb.from('locations').select('*').order('code').then(r => { if (r.error) throw r.error; return r.data; }),
         fetchAllRows('stock_levels', '*'),
@@ -6623,10 +6641,11 @@ function Stock({ onOpenPo }) {
         sb.from('stock_feed_runs').select('*').order('ran_at', { ascending: false }).limit(30).then(r => r.data || []),
         fetchAllRows('v_sku_unit_cost', '*').catch(() => []),
         fetchAllRows('shopify_listings', 'sku_code,price,product_status').catch(() => []),
-        fetchAllRows('v_stranded_stock', '*').catch(() => [])
+        fetchAllRows('v_stranded_stock', '*').catch(() => []),
+        fetchAllRows('stock_inserts', '*').catch(() => [])
       ]);
       if (DEEP_LINK.flag) { DEEP_LINK.flag = null; clearDeepLink(); }
-      setD({ skus, locs, stock, pipe, sales, runs, costs, listings, stranded });
+      setD({ skus, locs, stock, pipe, sales, runs, costs, listings, stranded, inserts });
       setErr('');
     } catch (e) { setErr('Could not load stock: ' + poErr(e)); }
   }, []);
@@ -6646,9 +6665,10 @@ function Stock({ onOpenPo }) {
     });
     const asOf = {}; locs.forEach(l => { asOf[l.code] = newest[l.code + '|' + truth[l.code]] || null; });
     const onHand = {}, detail = {}, shop = {}, unmatched = [];
+    const isInsert = new Set((d.inserts || []).map(x => String(x.ext_sku).trim().toLowerCase()));
     d.stock.forEach(r => {
       if (truth[r.location_code] === r.feed) {
-        if (!r.sku_code) { unmatched.push({ key: r.location_code + '|' + r.ext_sku, ext_sku: r.ext_sku, ext_name: r.ext_name, on_hand: r.on_hand, loc_name: locName[r.location_code] || r.location_code }); return; }
+        if (!r.sku_code) { if (isInsert.has(String(r.ext_sku).trim().toLowerCase()) || !r.on_hand) return; unmatched.push({ key: r.location_code + '|' + r.ext_sku, ext_sku: r.ext_sku, ext_name: r.ext_name, on_hand: r.on_hand, loc_name: locName[r.location_code] || r.location_code }); return; }
         const o = onHand[r.sku_code] || (onHand[r.sku_code] = {});
         o[r.location_code] = (o[r.location_code] || 0) + (r.on_hand || 0);
         (detail[r.sku_code] || (detail[r.sku_code] = [])).push(r);
@@ -6818,7 +6838,7 @@ function Stock({ onOpenPo }) {
     flag === 'stranded'
       ? RC(StockStranded, { items: m.stranded, locName: m.locName, onMatch: () => setFlag('unmatched') })
       : flag === 'unmatched'
-      ? RC(StockMatch, { items: m.unmatched, skus: d.skus, onDone: t => { setMsg({ tone: 'success', text: t }); load(); } })
+      ? RC(StockMatch, { items: m.unmatched, skus: d.skus, inserts: d.inserts, onDone: t => { setMsg({ tone: 'success', text: t }); load(); } })
       : shown.length === 0
         ? RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal" }, "Nothing matches these filters.")
         : RC('div', { className: "overflow-x-auto border border-line bg-white" }, RC('table', { className: "w-full text-sm" },
