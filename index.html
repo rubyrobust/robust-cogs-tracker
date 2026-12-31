@@ -6442,7 +6442,7 @@ const stockAgo = t => {
   return h < 1 ? Math.max(1, Math.round(h * 60)) + ' min ago' : h < 48 ? Math.round(h) + 'h ago' : Math.round(h / 24) + ' days ago';
 };
 const STOCK_LOW_DAYS = 30;
-const STOCK_STRANDED_LABEL = { unmatched: 'Not in master SKU list', discontinued: 'Discontinued but in stock', no_listing: 'No Shopify listing', listing_inactive: 'Shopify listing draft / archived', location_off: 'Warehouse not on in Shopify', shopify_zero: 'Shopify shows 0', amazon_stranded: 'Amazon stranded', bundle_component: 'Bundle uses a discontinued SKU' };
+const STOCK_STRANDED_LABEL = { unmatched: 'Not in master SKU list', discontinued: 'Discontinued but in stock', no_listing: 'No Shopify listing', listing_inactive: 'Shopify listing draft / archived', location_off: 'Warehouse not on in Shopify', shopify_zero: 'Shopify shows 0', amazon_stranded: 'Amazon stranded', unsellable: 'Damaged / not sellable', bundle_component: 'Bundle uses a discontinued SKU' };
 const stockMoney = n => n == null ? '—' : '$' + Math.round(Number(n)).toLocaleString('en-US');
 
 // CSV / pasted cells -> rows of cells
