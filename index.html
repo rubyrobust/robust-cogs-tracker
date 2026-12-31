@@ -2154,7 +2154,7 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         },
         className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
       }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard'),
-        profile.role === 'coo' && RC('select', {
+        (profile.role === 'coo' || profile.can_approve) && RC('select', {
           value: sku.status || 'active',
           title: 'SKU status',
           onChange: async e => {
@@ -2169,7 +2169,8 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
             } catch (err) { e.target.value = was; alert('Could not update status: ' + (err.message || 'unknown error')); }
           },
           className: "disp text-xs border border-line px-2 py-2 bg-white"
-        }, [['active', 'Status: Active'], ['sell_through', 'Status: Sell-through (no reorders)'], ['discontinued', 'Status: Discontinued']]
+        }, [['active', 'Status: Active'], ['sell_through', 'Status: Sell-through (no reorders)']]
+            .concat(profile.role === 'coo' || sku.status === 'discontinued' ? [['discontinued', 'Status: Discontinued']] : [])
             .concat(['draft', 'archived'].includes(sku.status) ? [[sku.status, 'Status: ' + sku.status[0].toUpperCase() + sku.status.slice(1)]] : [])
             .map(([k, l]) => RC('option', { key: k, value: k }, l))),
         profile.role === 'coo' && RC('button', {
@@ -6741,6 +6742,7 @@ function Stock({ onOpenPo }) {
     else if (flag === 'pipeline') list = list.filter(r => r.pipeTotal > 0);
     else if (flag === 'instock') list = list.filter(r => r.total > 0);
     else if (flag === 'stranded') list = list.filter(r => r.stranded.length);
+    else if (flag === 'sellthrough') list = list.filter(r => r.status === 'sell_through');
     if (q.trim()) {
       const s = q.trim().toLowerCase();
       list = list.filter(r => [r.code, r.product, r.variant].some(v => (v || '').toLowerCase().includes(s)));
@@ -6830,6 +6832,7 @@ function Stock({ onOpenPo }) {
       pill('pipeline', 'On order', m.rows.filter(r => r.pipeTotal > 0).length),
       m.rows.some(r => Object.keys(r.sh).length) && pill('shopify', 'Shopify ≠ warehouse', m.rows.filter(r => r.shopIssues.length).length),
       pill('stranded', 'Stranded', m.stranded.length),
+      pill('sellthrough', 'Sell-through (clear-out)', m.rows.filter(r => r.status === 'sell_through').length),
       pill('unmatched', 'Unmatched SKUs', m.unmatched.length)),
     RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
       RC('input', { value: q, onChange: e => setQ(e.target.value), placeholder: "Search SKU or product", className: "border border-line bg-white px-3 py-1.5 text-sm w-56" }),
