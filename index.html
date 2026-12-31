@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v42 · stock inserts + stranded alert</div>
+<div id="verbadge">v43 · sell-through status</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1298,7 +1298,7 @@ function Tracker({
       className: "flex flex-col items-end gap-1 shrink-0"
     }, disc && /*#__PURE__*/React.createElement(Badge, {
       tone: "muted"
-    }, "discontinued"), !disc && meta.missing && /*#__PURE__*/React.createElement(Badge, {
+    }, "discontinued"), s.status === 'sell_through' && RC(Badge, { tone: "warn" }, "sell-through"), !disc && meta.missing && /*#__PURE__*/React.createElement(Badge, {
       tone: "warn"
     }, "missing"), meta.pending > 0 && /*#__PURE__*/React.createElement(Badge, {
       tone: "muted"
@@ -2154,19 +2154,24 @@ function SkuCosts({ sku, configs, profile, onSaved, onDeleted }) {
         },
         className: "disp text-xs border px-3 py-2 " + (sku?.is_pinned ? "bg-ink text-bone border-ink" : "border-line hover:bg-white")
       }, sku?.is_pinned ? '★ Pinned' : '☆ Pin to dashboard'),
-        profile.role === 'coo' && RC('button', {
-          onClick: async () => {
-            const off = sku.status === 'discontinued';
-            if (!window.confirm(off ? 'Reactivate ' + sku.sku_code + '? It will be set to active.' : 'Discontinue ' + sku.sku_code + '? Its costs and history are kept, under the Discontinued tab.')) return;
+        profile.role === 'coo' && RC('select', {
+          value: sku.status || 'active',
+          title: 'SKU status',
+          onChange: async e => {
+            const v = e.target.value, was = sku.status || 'active';
+            const label = { active: 'active', sell_through: 'sell-through (we sell it until it runs out, no reorders, left out of forecasts)', discontinued: 'discontinued (costs and history are kept, under the Discontinued tab)', draft: 'draft', archived: 'archived' }[v];
+            if (!window.confirm('Set ' + sku.sku_code + ' to ' + label + '?')) { e.target.value = was; return; }
             try {
-              const { data, error } = await sb.from('skus').update({ status: off ? 'active' : 'discontinued' }).eq('id', sku.id).select('id');
+              const { data, error } = await sb.from('skus').update({ status: v }).eq('id', sku.id).select('id');
               if (error) throw error;
               if (!data || !data.length) throw new Error('Nothing was changed. Reload and try again.');
-              if (off) { onSaved && onSaved(); } else { onDeleted && onDeleted(); }
-            } catch (e) { alert('Could not update status: ' + (e.message || 'unknown error')); }
+              if (v === 'discontinued') { onDeleted && onDeleted(); } else { onSaved && onSaved(); }
+            } catch (err) { e.target.value = was; alert('Could not update status: ' + (err.message || 'unknown error')); }
           },
-          className: "disp text-xs border border-line px-3 py-2 hover:bg-white"
-        }, sku.status === 'discontinued' ? 'Reactivate' : 'Discontinue'),
+          className: "disp text-xs border border-line px-2 py-2 bg-white"
+        }, [['active', 'Status: Active'], ['sell_through', 'Status: Sell-through (no reorders)'], ['discontinued', 'Status: Discontinued']]
+            .concat(['draft', 'archived'].includes(sku.status) ? [[sku.status, 'Status: ' + sku.status[0].toUpperCase() + sku.status.slice(1)]] : [])
+            .map(([k, l]) => RC('option', { key: k, value: k }, l))),
         profile.role === 'coo' && RC('button', {
           onClick: async () => {
             const typed = window.prompt('Delete ' + sku.sku_code + ' and its unit costs and history?\nType the SKU code to confirm.');
@@ -5471,6 +5476,7 @@ function poLineWarnings(ref, { code, brand, supplierCode, supplierName, cost, ha
       out.push({ kind: 'supplier', text: others.length ? 'Set up with ' + others.join(', ') + ', not ' + (supplierName || supplierCode) : 'Not set up for ' + (supplierName || supplierCode) });
     }
   }
+  if (ref.skuByCode[c] && ref.skuByCode[c].status === 'sell_through') out.push({ kind: 'sellthrough', text: 'Sell-through SKU: we sell it until it runs out and do not reorder it. Check before ordering more.' });
   if (ref.skuByCode[c] && !hasAgreed) out.push({ kind: 'price', text: 'No unit cost for this supplier in the COGs tracker. Confirm the price before approval.' });
   if (cost !== '' && cost != null && Number(cost) === 0) out.push({ kind: 'zero', text: '$0 cost needs a reason' });
   return out;
@@ -6695,7 +6701,7 @@ function Stock({ onOpenPo }) {
     const hasSales = d.sales.length > 0;
     const known = {};
     d.skus.forEach(s => { if (s.sku_code) known[s.sku_code] = s; });
-    const codes = new Set([...d.skus.filter(s => scope === 'all' || ['active', 'draft'].includes(s.status)).map(s => s.sku_code), ...Object.keys(onHand), ...Object.keys(pipe)]);
+    const codes = new Set([...d.skus.filter(s => scope === 'all' || ['active', 'draft', 'sell_through'].includes(s.status)).map(s => s.sku_code), ...Object.keys(onHand), ...Object.keys(pipe)]);
     const rows = [...codes].filter(Boolean).map(code => {
       const s = known[code] || { sku_code: code, product_title: '(not in SKU list)', status: '' };
       const oh = onHand[code] || {};
@@ -6716,8 +6722,8 @@ function Stock({ onOpenPo }) {
         oh, total, p, pipeTotal, sold, cover, shopIssues, sh,
         cost: c, uc, price: pr, ohCost, ooCost, ohRetail: pr != null ? total * pr : null, ooRetail: pr != null ? pipeTotal * pr : null,
         stranded: strandedBy[code] || [],
-        out: total === 0 && (sold > 0 || s.status === 'active'),
-        low: cover != null && cover < STOCK_LOW_DAYS && total > 0
+        out: s.status !== 'sell_through' && total === 0 && (sold > 0 || s.status === 'active'),
+        low: s.status !== 'sell_through' && cover != null && cover < STOCK_LOW_DAYS && total > 0
       };
     });
     return { locs, locName, truth, asOf, rows, unmatched, hasSales, detail, stranded: d.stranded, hasPrice: Object.keys(price).length > 0 };
@@ -6830,7 +6836,7 @@ function Stock({ onOpenPo }) {
       sel(brand, setBrand, [['', 'Both brands'], ['CG', 'Concept Global'], ['RG', 'Robust Goods']]),
       sel(loc, setLoc, [['', 'All warehouses']].concat(m.locs.map(l => [l.code, l.name]))),
       sel(cat, setCat, [['', 'All categories']].concat(cats.map(c => [c, c.replace(/_/g, ' ')]))),
-      sel(scope, setScope, [['live', 'Active + draft SKUs'], ['all', 'Include discontinued']]),
+      sel(scope, setScope, [['live', 'Active, sell-through + draft'], ['all', 'Include discontinued']]),
       sel(sort, setSort, [['best', m.hasSales ? 'Best sellers first' : 'Best sellers (no sales yet)'], ['stock', 'Most stock first'], ['cover', 'Fewest days of cover'], ['pipeline', 'Most on order'], ['value', 'Highest total value'], ['sku', 'SKU A–Z']]),
       sel(group, setGroup, [['sku', 'By SKU'], ['product', 'By product']]),
       sel(show, setShow, [['units', 'Show units'], ['cost', 'Show value at cost'], ['retail', 'Show value at selling price']]),
@@ -6865,6 +6871,7 @@ function Stock({ onOpenPo }) {
                   !r.out && r.low && RC(Badge, { tone: 'warn', className: "mr-1" }, 'low'),
                   r.shopIssues.length > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, 'Shopify ≠'),
                   r.stranded && r.stranded.length > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, 'stranded'),
+                  r.status === 'sell_through' && RC(Badge, { tone: 'warn', className: "mr-1" }, 'sell-through'),
                   r.status === 'discontinued' && RC(Badge, null, 'discontinued'))),
               isOpen && RC('tr', { key: r.code + '-d', className: "bg-imgbg/60" }, RC('td', { colSpan: cols.length + STOCK_STAGES.length + 6, className: "px-4 py-3" },
                 RC('div', { className: "grid grid-cols-2 gap-6" },
