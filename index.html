@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v40 · stock + PO stages</div>
+<div id="verbadge">v41 · stock value + stranded check</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -423,7 +423,7 @@ if(typeof supabase==="undefined")throw new Error("Database library failed to ini
    CONFIG  — Supabase project (anon/publishable key is safe in frontend)
    ============================================================ */
 // Links from Slack: ?po=<id> opens that PO, ?invoice=<id> opens that invoice
-const DEEP_LINK = (() => { try { const q = new URLSearchParams(location.search); return { po: q.get('po'), invoice: q.get('invoice') }; } catch (e) { return {}; } })();
+const DEEP_LINK = (() => { try { const q = new URLSearchParams(location.search); return { po: q.get('po'), invoice: q.get('invoice'), view: q.get('view'), flag: q.get('flag') }; } catch (e) { return {}; } })();
 const clearDeepLink = () => { try { if (location.search) history.replaceState(null, '', location.pathname + location.hash); } catch (e) {} };
 const AUTH_LINK_TYPE = (location.hash.match(/[#&]type=([a-z]+)/) || [])[1] || '';
 const AUTH_LINK_ERROR = /error_code=otp_expired|error=access_denied/.test(location.hash) ? 'That link has expired or was already used. Enter your email below and choose "Forgot password?" to get a new one.' : '';
@@ -899,7 +899,7 @@ function Tracker({
   profile
 }) {
   const canApprove = !!profile.can_approve;
-  const [view, setView] = useState(DEEP_LINK.po ? 'pos' : DEEP_LINK.invoice ? 'invoices' : 'dashboard'); // dashboard | pos | costs | insights | landed | simulator | agreed | approvals | users
+  const [view, setView] = useState(DEEP_LINK.po ? 'pos' : DEEP_LINK.invoice ? 'invoices' : DEEP_LINK.view === 'stock' ? 'stock' : 'dashboard'); // dashboard | pos | costs | insights | landed | simulator | agreed | approvals | users
   const [showPw, setShowPw] = useState(false);
   const [stores, setStores] = useState([]);
   const [storeId, setStoreId] = useState(null);
@@ -6421,7 +6421,7 @@ async function invOpenFile(path) {
 const invSafeName = n => String(n || 'invoice').replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
 
 /* ============================================================
-   STOCK (v40): stock by warehouse + PO pipeline by stage.
+   STOCK (v41): stock by warehouse + PO pipeline by stage.
    Feeds: Warehance (FE), Amazon, Shopify (Fiege), QLS, EcommOps sheet,
    or a file upload. Each warehouse uses its own feed, or the newest file upload.
    ============================================================ */
@@ -6435,6 +6435,8 @@ const stockAgo = t => {
   return h < 1 ? Math.max(1, Math.round(h * 60)) + ' min ago' : h < 48 ? Math.round(h) + 'h ago' : Math.round(h / 24) + ' days ago';
 };
 const STOCK_LOW_DAYS = 30;
+const STOCK_STRANDED_LABEL = { unmatched: 'Not in master SKU list', discontinued: 'Discontinued but in stock', no_listing: 'No Shopify listing', listing_inactive: 'Shopify listing draft / archived', location_off: 'Warehouse not on in Shopify', shopify_zero: 'Shopify shows 0', amazon_stranded: 'Amazon stranded', bundle_component: 'Bundle uses a discontinued SKU' };
+const stockMoney = n => n == null ? '—' : '$' + Math.round(Number(n)).toLocaleString('en-US');
 
 // CSV / pasted cells -> rows of cells
 function stockParseText(text) {
@@ -6576,6 +6578,24 @@ function StockMatch({ items, skus, onDone }) {
         RC('td', { className: "px-3 py-2 text-right" }, RC('button', { onClick: () => save(it), disabled: busy === it.key, className: "disp text-xs font-semibold bg-ink text-bone px-3 py-1.5 disabled:opacity-40" }, 'Match')))))));
 }
 
+function StockStranded({ items, locName, onMatch }) {
+  if (!items.length) return RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal mb-4" }, "No stranded stock found. The check covers: not in the master SKU list, discontinued but in stock, and (once the Shopify and Amazon feeds are on) no or inactive Shopify listing, warehouse not switched on in Shopify, Shopify showing 0, Amazon stranded, and bundles built on a discontinued SKU.");
+  const groups = {};
+  items.forEach(x => { (groups[x.reason] || (groups[x.reason] = [])).push(x); });
+  return RC('div', { className: "space-y-4 mb-4" }, Object.keys(groups).map(k => {
+    const g = groups[k].slice().sort((a, b) => (b.on_hand || 0) - (a.on_hand || 0));
+    return RC('div', { key: k, className: "bg-white border border-line" },
+      RC('div', { className: "px-4 py-2 border-b border-line flex justify-between items-center" },
+        RC('div', { className: "disp font-semibold" }, (STOCK_STRANDED_LABEL[k] || k) + ' · ' + g.length + ' lines, ' + g.reduce((a, x) => a + (x.on_hand || 0), 0).toLocaleString('en-US') + ' units'),
+        k === 'unmatched' && RC('button', { onClick: onMatch, className: "disp text-xs font-semibold border border-ink px-3 py-1" }, 'Match SKUs')),
+      RC('table', { className: "w-full text-sm" }, RC('tbody', null, g.map((x, i) => RC('tr', { key: i, className: "border-t border-line" },
+        RC('td', { className: "px-3 py-1.5 disp font-semibold whitespace-nowrap" }, x.sku_code || x.ext_sku),
+        RC('td', { className: "px-3 py-1.5" }, x.location_code ? (locName[x.location_code] || x.location_code) : ''),
+        RC('td', { className: "px-3 py-1.5 num text-right" }, x.on_hand != null ? Number(x.on_hand).toLocaleString('en-US') : ''),
+        RC('td', { className: "px-3 py-1.5 text-metal" }, x.detail))))));
+  }));
+}
+
 function Stock({ onOpenPo }) {
   const [d, setD] = useState(null);
   const [err, setErr] = useState('');
@@ -6585,7 +6605,8 @@ function Stock({ onOpenPo }) {
   const [loc, setLoc] = useState('');
   const [cat, setCat] = useState('');
   const [scope, setScope] = useState('live');
-  const [flag, setFlag] = useState('');
+  const [flag, setFlag] = useState(DEEP_LINK.flag || '');
+  const [show, setShow] = useState('units');
   const [sort, setSort] = useState('best');
   const [group, setGroup] = useState('sku');
   const [open, setOpen] = useState(null);
@@ -6593,15 +6614,19 @@ function Stock({ onOpenPo }) {
 
   const load = useCallback(async () => {
     try {
-      const [skus, locs, stock, pipe, sales, runs] = await Promise.all([
-        fetchAllRows('skus', 'id,sku_code,product_title,variant_title,status,category'),
+      const [skus, locs, stock, pipe, sales, runs, costs, listings, stranded] = await Promise.all([
+        fetchAllRows('skus', 'id,sku_code,product_title,variant_title,status,category,retail_price_usd'),
         sb.from('locations').select('*').order('code').then(r => { if (r.error) throw r.error; return r.data; }),
         fetchAllRows('stock_levels', '*'),
         fetchAllRows('v_po_pipeline', '*'),
         fetchAllRows('v_sku_sales_30d', '*').catch(() => []),
-        sb.from('stock_feed_runs').select('*').order('ran_at', { ascending: false }).limit(30).then(r => r.data || [])
+        sb.from('stock_feed_runs').select('*').order('ran_at', { ascending: false }).limit(30).then(r => r.data || []),
+        fetchAllRows('v_sku_unit_cost', '*').catch(() => []),
+        fetchAllRows('shopify_listings', 'sku_code,price,product_status').catch(() => []),
+        fetchAllRows('v_stranded_stock', '*').catch(() => [])
       ]);
-      setD({ skus, locs, stock, pipe, sales, runs });
+      if (DEEP_LINK.flag) { DEEP_LINK.flag = null; clearDeepLink(); }
+      setD({ skus, locs, stock, pipe, sales, runs, costs, listings, stranded });
       setErr('');
     } catch (e) { setErr('Could not load stock: ' + poErr(e)); }
   }, []);
@@ -6632,10 +6657,18 @@ function Stock({ onOpenPo }) {
         s[r.location_code] = (s[r.location_code] || 0) + (r.available != null ? r.available : r.on_hand || 0);
       }
     });
+    const cost = {}; d.costs.forEach(c => { cost[c.sku_code] = c; });
+    const price = {};
+    d.listings.forEach(l => { if (l.sku_code && l.price != null && (l.product_status === 'ACTIVE' || price[l.sku_code] == null)) price[l.sku_code] = Math.max(price[l.sku_code] || 0, Number(l.price)); });
+    d.skus.forEach(k => { if (k.sku_code && price[k.sku_code] == null && Number(k.retail_price_usd) > 0) price[k.sku_code] = Number(k.retail_price_usd); });
+    const strandedBy = {};
+    d.stranded.forEach(x => { const k = x.sku_code || x.ext_sku; (strandedBy[k] || (strandedBy[k] = [])).push(x); });
     const pipe = {};
     d.pipe.forEach(p => {
-      const x = pipe[p.sku_code] || (pipe[p.sku_code] = { lines: [] });
+      const x = pipe[p.sku_code] || (pipe[p.sku_code] = { lines: [], cost: {} });
       x[p.stage] = (x[p.stage] || 0) + (p.qty_open || 0);
+      const uc = p.unit_cost != null ? Number(p.unit_cost) : (cost[p.sku_code] ? Number(cost[p.sku_code].unit_cost) : 0);
+      x.cost[p.stage] = (x.cost[p.stage] || 0) + (p.qty_open || 0) * uc;
       x.lines.push(p);
     });
     const sales = {}; d.sales.forEach(s => { sales[s.sku_code] = s; });
@@ -6647,8 +6680,13 @@ function Stock({ onOpenPo }) {
       const s = known[code] || { sku_code: code, product_title: '(not in SKU list)', status: '' };
       const oh = onHand[code] || {};
       const total = Object.values(oh).reduce((a, b) => a + b, 0);
-      const p = pipe[code] || { lines: [] };
+      const p = pipe[code] || { lines: [], cost: {} };
       const pipeTotal = STOCK_STAGES.reduce((a, [k]) => a + (p[k] || 0), 0);
+      const c = cost[code] || null;
+      const uc = c ? Number(c.unit_cost) : null;
+      const pr = price[code] != null ? price[code] : null;
+      const ohCost = uc != null ? total * uc : null;
+      const ooCost = STOCK_STAGES.reduce((a, [k]) => a + (p.cost[k] || 0), 0);
       const sold = sales[code] ? Number(sales[code].units_30d) || 0 : 0;
       const cover = sold > 0 ? Math.round(total / (sold / 30)) : null;
       const sh = shop[code] || {};
@@ -6656,11 +6694,13 @@ function Stock({ onOpenPo }) {
       return {
         code, product: s.product_title || '', variant: s.variant_title || '', status: s.status, category: s.category || '', brand: stockBrand(s),
         oh, total, p, pipeTotal, sold, cover, shopIssues, sh,
+        cost: c, uc, price: pr, ohCost, ooCost, ohRetail: pr != null ? total * pr : null, ooRetail: pr != null ? pipeTotal * pr : null,
+        stranded: strandedBy[code] || [],
         out: total === 0 && (sold > 0 || s.status === 'active'),
         low: cover != null && cover < STOCK_LOW_DAYS && total > 0
       };
     });
-    return { locs, locName, truth, asOf, rows, unmatched, hasSales, detail };
+    return { locs, locName, truth, asOf, rows, unmatched, hasSales, detail, stranded: d.stranded, hasPrice: Object.keys(price).length > 0 };
   }, [d, scope]);
 
   const shown = useMemo(() => {
@@ -6674,6 +6714,7 @@ function Stock({ onOpenPo }) {
     else if (flag === 'shopify') list = list.filter(r => r.shopIssues.length);
     else if (flag === 'pipeline') list = list.filter(r => r.pipeTotal > 0);
     else if (flag === 'instock') list = list.filter(r => r.total > 0);
+    else if (flag === 'stranded') list = list.filter(r => r.stranded.length);
     if (q.trim()) {
       const s = q.trim().toLowerCase();
       list = list.filter(r => [r.code, r.product, r.variant].some(v => (v || '').toLowerCase().includes(s)));
@@ -6686,6 +6727,11 @@ function Stock({ onOpenPo }) {
         x.n++;
         Object.keys(r.oh).forEach(lc => { x.oh[lc] = (x.oh[lc] || 0) + r.oh[lc]; });
         x.total += r.total; x.pipeTotal += r.pipeTotal; x.sold += r.sold;
+        x.ohCost = (x.ohCost || 0) + (r.ohCost || 0); x.ooCost = (x.ooCost || 0) + (r.ooCost || 0);
+        x.ohRetail = (x.ohRetail || 0) + (r.ohRetail || 0); x.ooRetail = (x.ooRetail || 0) + (r.ooRetail || 0);
+        x.stranded = (x.stranded || []).concat(r.stranded);
+        Object.keys(r.p.cost || {}).forEach(st => { x.p.cost = x.p.cost || {}; x.p.cost[st] = (x.p.cost[st] || 0) + r.p.cost[st]; });
+        x.price = x.price || r.price; x.uc = x.uc || r.uc;
         STOCK_STAGES.forEach(([st]) => { x.p[st] = (x.p[st] || 0) + (r.p[st] || 0); });
         x.p.lines = x.p.lines.concat(r.p.lines);
         x.shopIssues = x.shopIssues.concat(r.shopIssues);
@@ -6696,6 +6742,7 @@ function Stock({ onOpenPo }) {
     const by = {
       best: (a, b) => b.sold - a.sold || b.total - a.total || a.code.localeCompare(b.code),
       stock: (a, b) => b.total - a.total || a.code.localeCompare(b.code),
+      value: (a, b) => ((b.ohCost || 0) + (b.ooCost || 0)) - ((a.ohCost || 0) + (a.ooCost || 0)) || a.code.localeCompare(b.code),
       cover: (a, b) => (a.cover == null ? 1e9 : a.cover) - (b.cover == null ? 1e9 : b.cover) || b.sold - a.sold,
       pipeline: (a, b) => b.pipeTotal - a.pipeTotal || a.code.localeCompare(b.code),
       sku: (a, b) => a.code.localeCompare(b.code)
@@ -6716,6 +6763,12 @@ function Stock({ onOpenPo }) {
   }, label, n != null ? ' (' + n + ')' : '');
   const sel = (v, set, opts) => RC('select', { value: v, onChange: e => set(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm" }, opts.map(([k, l]) => RC('option', { key: k, value: k }, l)));
   const th = (h, right, key) => RC('th', { key: key || h, className: "px-2 py-2 whitespace-nowrap " + (right ? 'text-right' : 'text-left') }, h);
+  const val = (r, units, stage) => show === 'units' ? units : show === 'cost' ? (stage ? (r.p.cost || {})[stage] : (r.uc != null ? (units || 0) * r.uc : null)) : (r.price != null ? (units || 0) * r.price : null);
+  const fmt = v => v == null || v === 0 ? '' : show === 'units' ? Number(v).toLocaleString('en-US') : stockMoney(v);
+  const ohCostAll = sum(r => r.ohCost || 0), ooCostAll = sum(r => r.ooCost || 0);
+  const ohRetAll = sum(r => r.ohRetail || 0), ooRetAll = sum(r => r.ooRetail || 0);
+  const noCost = m.rows.filter(r => r.uc == null && (r.total || r.pipeTotal)).length;
+  const strandedUnits = (m.stranded || []).reduce((a, x) => a + (x.on_hand || 0), 0);
   const stageLines = r => [...r.p.lines].sort((a, b) => STOCK_STAGES.findIndex(s => s[0] === a.stage) - STOCK_STAGES.findIndex(s => s[0] === b.stage) || (a.po_number || '').localeCompare(b.po_number || ''));
 
   return RC('div', { className: "flex-1 overflow-auto p-6" },
@@ -6740,12 +6793,17 @@ function Stock({ onOpenPo }) {
       RC(PoTile, { label: "Ordered", value: sum(r => r.p.ordered || 0).toLocaleString('en-US'), sub: 'approved / sent, not in production' }),
       RC(PoTile, { label: "In production", value: sum(r => (r.p.production || 0) + (r.p.ready || 0)).toLocaleString('en-US'), sub: sum(r => r.p.ready || 0) ? sum(r => r.p.ready || 0).toLocaleString('en-US') + ' ready at factory' : 'incl. ready at factory' }),
       RC(PoTile, { label: "On the water", value: sum(r => (r.p.transit || 0) + (r.p.arrived || 0)).toLocaleString('en-US'), sub: sum(r => r.p.arrived || 0) ? sum(r => r.p.arrived || 0).toLocaleString('en-US') + ' arrived, not booked in' : 'incl. arrived, not booked in' }),
-      RC(PoTile, { label: "Unmatched warehouse SKUs", value: m.unmatched.length, tone: m.unmatched.length ? 'warn' : null, sub: m.unmatched.length ? 'not counted until matched' : null })),
+      RC(PoTile, { label: "Stranded stock", value: strandedUnits.toLocaleString('en-US'), tone: m.stranded.length ? 'error' : null, sub: m.stranded.length ? m.stranded.length + ' lines customers cannot buy' : 'nothing stranded found' })),
+    RC('div', { className: "grid grid-cols-3 gap-3 mb-5" },
+      RC(PoTile, { label: "Inventory value on hand (cost)", value: stockMoney(ohCostAll), sub: m.hasPrice ? stockMoney(ohRetAll) + ' at selling price' : 'selling price fills in with the Shopify feed' }),
+      RC(PoTile, { label: "On order (cost)", value: stockMoney(ooCostAll), sub: (m.hasPrice ? stockMoney(ooRetAll) + ' at selling price · ' : '') + 'from PO prices' }),
+      RC(PoTile, { label: "Total inventory (on hand + on order)", value: stockMoney(ohCostAll + ooCostAll), sub: (m.hasPrice ? stockMoney(ohRetAll + ooRetAll) + ' at selling price' : 'at cost') + (noCost ? ' · ' + noCost + ' SKUs have no unit cost' : '') })),
     RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
       pill('', 'All'), pill('instock', 'In stock'), pill('out', 'Out of stock', m.rows.filter(r => r.out).length),
       m.hasSales && pill('low', 'Under ' + STOCK_LOW_DAYS + ' days cover', m.rows.filter(r => r.low || r.out).length),
       pill('pipeline', 'On order', m.rows.filter(r => r.pipeTotal > 0).length),
       m.rows.some(r => Object.keys(r.sh).length) && pill('shopify', 'Shopify ≠ warehouse', m.rows.filter(r => r.shopIssues.length).length),
+      pill('stranded', 'Stranded', m.stranded.length),
       pill('unmatched', 'Unmatched SKUs', m.unmatched.length)),
     RC('div', { className: "flex flex-wrap items-center gap-2 mb-3" },
       RC('input', { value: q, onChange: e => setQ(e.target.value), placeholder: "Search SKU or product", className: "border border-line bg-white px-3 py-1.5 text-sm w-56" }),
@@ -6753,10 +6811,13 @@ function Stock({ onOpenPo }) {
       sel(loc, setLoc, [['', 'All warehouses']].concat(m.locs.map(l => [l.code, l.name]))),
       sel(cat, setCat, [['', 'All categories']].concat(cats.map(c => [c, c.replace(/_/g, ' ')]))),
       sel(scope, setScope, [['live', 'Active + draft SKUs'], ['all', 'Include discontinued']]),
-      sel(sort, setSort, [['best', m.hasSales ? 'Best sellers first' : 'Best sellers (no sales yet)'], ['stock', 'Most stock first'], ['cover', 'Fewest days of cover'], ['pipeline', 'Most on order'], ['sku', 'SKU A–Z']]),
+      sel(sort, setSort, [['best', m.hasSales ? 'Best sellers first' : 'Best sellers (no sales yet)'], ['stock', 'Most stock first'], ['cover', 'Fewest days of cover'], ['pipeline', 'Most on order'], ['value', 'Highest total value'], ['sku', 'SKU A–Z']]),
       sel(group, setGroup, [['sku', 'By SKU'], ['product', 'By product']]),
+      sel(show, setShow, [['units', 'Show units'], ['cost', 'Show value at cost'], ['retail', 'Show value at selling price']]),
       RC('span', { className: "text-xs text-metal ml-1" }, shown.length + ' rows')),
-    flag === 'unmatched'
+    flag === 'stranded'
+      ? RC(StockStranded, { items: m.stranded, locName: m.locName, onMatch: () => setFlag('unmatched') })
+      : flag === 'unmatched'
       ? RC(StockMatch, { items: m.unmatched, skus: d.skus, onDone: t => { setMsg({ tone: 'success', text: t }); load(); } })
       : shown.length === 0
         ? RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal" }, "Nothing matches these filters.")
@@ -6765,7 +6826,7 @@ function Stock({ onOpenPo }) {
             RC('tr', null,
               th(group === 'product' ? 'Product' : 'SKU'),
               cols.map(l => RC('th', { key: l.code, className: "px-2 py-2 text-right whitespace-nowrap" + (loc === l.code ? ' text-ink' : '') }, l.name)),
-              th('On hand', true), STOCK_STAGES.map(([k, l]) => th(l, true, k)), th('Sold 30d', true), th('Days cover', true), th(''))),
+              th('On hand', true), STOCK_STAGES.map(([k, l]) => th(l, true, k)), th('Total', true), th('Sold 30d', true), th('Days cover', true), th(''))),
           RC('tbody', null, shown.map(r => {
             const isOpen = open === r.code;
             return [
@@ -6773,19 +6834,25 @@ function Stock({ onOpenPo }) {
                 RC('td', { className: "px-2 py-2" },
                   RC('div', { className: "disp font-semibold whitespace-nowrap" }, (isOpen ? '▾ ' : '▸ ') + r.code, r.isGroup && RC('span', { className: "text-metal font-normal" }, ' · ' + r.n + ' SKUs')),
                   !r.isGroup && RC('div', { className: "text-xs text-metal truncate max-w-[260px]" }, [r.product, r.variant].filter(Boolean).join(' · '))),
-                cols.map(l => RC('td', { key: l.code, className: "px-2 py-2 num text-right" + (loc === l.code ? ' font-semibold' : '') }, stockNum(r.oh[l.code]))),
-                RC('td', { className: "px-2 py-2 num text-right font-semibold" }, r.total ? r.total.toLocaleString('en-US') : RC('span', { className: r.out ? 'text-error' : 'text-metal' }, '0')),
-                STOCK_STAGES.map(([k]) => RC('td', { key: k, className: "px-2 py-2 num text-right text-slateblue" }, stockNum(r.p[k]))),
+                cols.map(l => RC('td', { key: l.code, className: "px-2 py-2 num text-right" + (loc === l.code ? ' font-semibold' : '') }, fmt(val(r, r.oh[l.code])))),
+                RC('td', { className: "px-2 py-2 num text-right font-semibold" }, r.total ? (fmt(val(r, r.total)) || '—') : RC('span', { className: r.out ? 'text-error' : 'text-metal' }, '0')),
+                STOCK_STAGES.map(([k]) => RC('td', { key: k, className: "px-2 py-2 num text-right text-slateblue" }, fmt(show === 'cost' ? val(r, r.p[k], k) : val(r, r.p[k])))),
+                RC('td', { className: "px-2 py-2 num text-right font-semibold" }, fmt(show === 'cost' ? (r.ohCost || 0) + (r.ooCost || 0) : val(r, r.total + r.pipeTotal))),
                 RC('td', { className: "px-2 py-2 num text-right" }, m.hasSales ? stockNum(r.sold) : RC('span', { className: "text-metal" }, '—')),
                 RC('td', { className: "px-2 py-2 num text-right" + (r.low || r.out ? ' text-error font-semibold' : '') }, r.cover != null ? r.cover : '—'),
                 RC('td', { className: "px-2 py-2 text-right whitespace-nowrap" },
                   r.out && RC(Badge, { tone: 'error', className: "mr-1" }, 'out'),
                   !r.out && r.low && RC(Badge, { tone: 'warn', className: "mr-1" }, 'low'),
                   r.shopIssues.length > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, 'Shopify ≠'),
+                  r.stranded && r.stranded.length > 0 && RC(Badge, { tone: 'error', className: "mr-1" }, 'stranded'),
                   r.status === 'discontinued' && RC(Badge, null, 'discontinued'))),
-              isOpen && RC('tr', { key: r.code + '-d', className: "bg-imgbg/60" }, RC('td', { colSpan: cols.length + STOCK_STAGES.length + 5, className: "px-4 py-3" },
+              isOpen && RC('tr', { key: r.code + '-d', className: "bg-imgbg/60" }, RC('td', { colSpan: cols.length + STOCK_STAGES.length + 6, className: "px-4 py-3" },
                 RC('div', { className: "grid grid-cols-2 gap-6" },
                   RC('div', null,
+                    !r.isGroup && RC('div', { className: "text-xs mb-2" },
+                      r.cost ? 'Unit cost ' + poMoney2(r.uc) + ' (' + r.cost.supplier_code + ', ' + r.cost.basis + ')' + (r.cost.moq ? ' · MOQ ' + Number(r.cost.moq).toLocaleString('en-US') : '') + (r.cost.lead_time_days ? ' · lead time ' + r.cost.lead_time_days + ' days' : '') : RC('span', { className: "text-error" }, 'No unit cost in the COGs tracker'),
+                      r.price != null ? ' · selling price ' + poMoney2(r.price) : ''),
+                    r.stranded && r.stranded.length > 0 && RC('div', { className: "text-xs text-error mb-2" }, r.stranded.map((x, i) => RC('div', { key: i }, '⚠ ' + (x.location_code ? (m.locName[x.location_code] || x.location_code) + ': ' : '') + x.detail + (x.on_hand ? ' (' + x.on_hand + ' units)' : '')))),
                     RC('div', { className: "disp text-[11px] text-metal uppercase tracking-wide mb-1" }, 'In warehouses'),
                     !r.isGroup && (m.detail[r.code] || []).length > 0
                       ? RC('table', { className: "w-full text-xs bg-white border border-line" }, RC('tbody', null, m.detail[r.code].map((x, i) => RC('tr', { key: i, className: "border-t border-line" },
