@@ -97,7 +97,7 @@ body aside.border-r{ border-color:#e6ded2 !important; background-color:#f3efe8; 
 </head><body>
 <div id="root"><div style="padding:3rem;text-align:center;font-family:Roboto,sans-serif;color:#8a8e91"><div style="font-family:'Roboto Condensed';text-transform:uppercase;font-weight:700;font-size:1.4rem;color:#0a0c10">COGS Tracker</div><div style="margin-top:.4rem">Starting…</div></div></div>
 <div id="fatal"><h2>The app couldn't start</h2><p id="fatal-msg" style="color:#4a5c66"></p><p style="color:#8a8e91;font-size:.9rem">Send this line to Ruby and reload.</p></div>
-<div id="verbadge">v43 · sell-through status</div>
+<div id="verbadge">v44 · inventory value reports</div>
 <script>
 window.__mounted=false;
 function fatal(m){try{document.getElementById('fatal-msg').textContent=m;document.getElementById('fatal').style.display='block';var r=document.getElementById('root');if(r)r.innerHTML='';}catch(e){}}
@@ -1183,6 +1183,7 @@ function Tracker({
     cogsByConfig: cogsByConfig,
     storeName: (stores.find(s => s.id === storeId) || {}).name
   }), view === 'stock' && RC(Stock, {
+    profile: profile,
     onOpenPo: id => { DEEP_LINK.po = id; setView('pos'); }
   }), view === 'invoices' && RC(SupplierInvoices, {
     profile: profile
@@ -6621,7 +6622,159 @@ function StockStranded({ items, locName, onMatch }) {
   }));
 }
 
-function Stock({ onOpenPo }) {
+// Month-end inventory value reports (snapshots saved in inventory_value_snapshots)
+const STOCK_STAGE_LABEL = Object.fromEntries(STOCK_STAGES);
+const stockDateLabel = d => d ? new Date(d + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+async function stockSnapshotRows(date) {
+  let from = 0, out = [];
+  for (let guard = 0; guard < 20; guard++) {
+    const r = await sb.from('inventory_value_snapshots').select('*').eq('snapshot_date', date).order('id').range(from, from + 999);
+    if (r.error) throw r.error;
+    out = out.concat(r.data || []);
+    if ((r.data || []).length < 1000) break;
+    from += 1000;
+  }
+  return out;
+}
+function StockReports({ profile, locs, onBack }) {
+  const [list, setList] = useState(null);
+  const [date, setDate] = useState('');
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const canTake = profile && (profile.role === 'coo' || profile.can_approve);
+  const locName = {}; (locs || []).forEach(l => { locName[l.code] = l.name; });
+  const loadList = useCallback(async () => {
+    const r = await sb.from('v_inventory_snapshot_summary').select('*').order('snapshot_date', { ascending: false });
+    if (r.error) { setErr('Could not load reports: ' + poErr(r.error)); return; }
+    setList(r.data || []);
+    setDate(cur => cur && (r.data || []).some(x => x.snapshot_date === cur) ? cur : ((r.data || [])[0] || {}).snapshot_date || '');
+  }, []);
+  useEffect(() => { loadList(); }, [loadList]);
+  useEffect(() => {
+    if (!date) { setRows(null); return; }
+    setRows(null);
+    stockSnapshotRows(date).then(setRows).catch(e => setErr('Could not load the report: ' + poErr(e)));
+  }, [date]);
+
+  const takeNow = async () => {
+    if (!confirm('Save a snapshot of stock on hand + on order as of now, for today (' + stockDateLabel(new Date().toISOString().slice(0, 10)) + ')? If today already has one, it is replaced.')) return;
+    setBusy(true); setMsg(''); setErr('');
+    const r = await sb.rpc('erp_take_inventory_snapshot', {});
+    setBusy(false);
+    if (r.error) { setErr('Could not take the snapshot: ' + poErr(r.error)); return; }
+    setMsg('Snapshot saved for ' + stockDateLabel(r.data && r.data.date) + '.');
+    setDate(r.data && r.data.date);
+    loadList();
+  };
+
+  const sumRow = useMemo(() => (list || []).find(x => x.snapshot_date === date) || null, [list, date]);
+  const prev = useMemo(() => { const i = (list || []).findIndex(x => x.snapshot_date === date); return i >= 0 ? (list || [])[i + 1] || null : null; }, [list, date]);
+  const agg = useMemo(() => {
+    if (!rows) return null;
+    const by = (kind, keyFn) => {
+      const g = {};
+      rows.filter(r => r.kind === kind).forEach(r => {
+        const k = keyFn(r);
+        const x = g[k] || (g[k] = { key: k, units: 0, cost: 0, retail: 0, noCost: 0 });
+        x.units += Number(r.qty) || 0; x.cost += Number(r.value_cost) || 0; x.retail += Number(r.value_retail) || 0;
+        if (r.unit_cost == null) x.noCost += Number(r.qty) || 0;
+      });
+      return Object.values(g).sort((a, b) => b.cost - a.cost || b.units - a.units);
+    };
+    const catKey = r => (r.brand || 'Unmatched') + ' · ' + (r.category ? r.category.replace(/_/g, ' ') : r.sku_code ? 'no category' : 'not in master SKU list');
+    return {
+      ohLoc: by('on_hand', r => locName[r.location_code] || r.location_code || '—'),
+      ooLoc: by('on_order', r => locName[r.location_code] || r.location_code || 'No destination'),
+      ooStage: by('on_order', r => STOCK_STAGE_LABEL[r.stage] || r.stage || '—'),
+      ohBrand: by('on_hand', r => r.brand || 'Unmatched'),
+      ooBrand: by('on_order', r => r.brand || '—'),
+      ohCat: by('on_hand', catKey),
+      ooCat: by('on_order', catKey)
+    };
+  }, [rows, locs]);
+
+  const money = v => stockMoney(v);
+  const num = v => Number(v || 0).toLocaleString('en-US');
+  const missing = sumRow ? (locs || []).filter(l => l.active !== false && !(sumRow.on_hand_locations || []).includes(l.code)).map(l => l.name) : [];
+  const delta = (a, b) => { if (b == null || a == null) return null; const d = Number(a) - Number(b); return (d >= 0 ? '+' : '−') + '$' + Math.round(Math.abs(d)).toLocaleString('en-US'); };
+  const table = (title, items, note) => RC('div', { className: "bg-white border border-line mb-4" },
+    RC('div', { className: "disp text-sm font-semibold px-3 py-2 border-b border-line flex justify-between" }, title, note && RC('span', { className: "text-xs text-metal font-normal" }, note)),
+    items.length === 0 ? RC('div', { className: "px-3 py-3 text-sm text-metal" }, 'Nothing here.') :
+    RC('table', { className: "w-full text-sm" },
+      RC('thead', { className: "bg-imgbg disp text-[11px] text-metal" }, RC('tr', null,
+        RC('th', { className: "px-3 py-1.5 text-left" }, ''), RC('th', { className: "px-3 py-1.5 text-right" }, 'Units'),
+        RC('th', { className: "px-3 py-1.5 text-right" }, 'Value at cost'), RC('th', { className: "px-3 py-1.5 text-right" }, 'Value at selling price'))),
+      RC('tbody', null, items.map(x => RC('tr', { key: x.key, className: "border-t border-line" },
+        RC('td', { className: "px-3 py-1.5" }, x.key, x.noCost ? RC('span', { className: "text-[11px] text-warn ml-2" }, num(x.noCost) + ' units have no unit cost') : null),
+        RC('td', { className: "px-3 py-1.5 text-right" }, num(x.units)),
+        RC('td', { className: "px-3 py-1.5 text-right" }, money(x.cost)),
+        RC('td', { className: "px-3 py-1.5 text-right" }, x.retail ? money(x.retail) : '—'))),
+        RC('tr', { className: "border-t-2 border-ink font-semibold" },
+          RC('td', { className: "px-3 py-1.5" }, 'Total'),
+          RC('td', { className: "px-3 py-1.5 text-right" }, num(items.reduce((a, x) => a + x.units, 0))),
+          RC('td', { className: "px-3 py-1.5 text-right" }, money(items.reduce((a, x) => a + x.cost, 0))),
+          RC('td', { className: "px-3 py-1.5 text-right" }, money(items.reduce((a, x) => a + x.retail, 0)))))));
+
+  const dlSummary = () => {
+    const out = [];
+    const push = (section, items) => items.forEach(x => out.push({ section, group: x.key, units: x.units, cost: Math.round(x.cost * 100) / 100, retail: Math.round(x.retail * 100) / 100, no_cost: x.noCost }));
+    push('On hand by warehouse', agg.ohLoc); push('On hand by brand', agg.ohBrand); push('On hand by brand and category', agg.ohCat);
+    push('On order by destination', agg.ooLoc); push('On order by stage', agg.ooStage); push('On order by brand', agg.ooBrand); push('On order by brand and category', agg.ooCat);
+    downloadCSV('inventory-value-summary-' + date + '.csv', [
+      { label: 'snapshot_date', get: () => date }, { label: 'section', get: r => r.section }, { label: 'group', get: r => r.group },
+      { label: 'units', get: r => r.units }, { label: 'value_at_cost_usd', get: r => r.cost }, { label: 'value_at_selling_price_usd', get: r => r.retail },
+      { label: 'units_without_unit_cost', get: r => r.no_cost }], out);
+  };
+  const dlLines = () => downloadCSV('inventory-value-lines-' + date + '.csv', [
+    { label: 'snapshot_date', get: r => r.snapshot_date }, { label: 'type', get: r => r.kind === 'on_hand' ? 'On hand' : 'On order' },
+    { label: 'warehouse', get: r => locName[r.location_code] || r.location_code }, { label: 'brand', get: r => r.brand }, { label: 'category', get: r => r.category },
+    { label: 'sku', get: r => r.sku_code }, { label: 'warehouse_sku', get: r => r.ext_sku }, { label: 'product', get: r => r.product_title || r.ext_name }, { label: 'variant', get: r => r.variant_title },
+    { label: 'po_number', get: r => r.po_number }, { label: 'po_stage', get: r => STOCK_STAGE_LABEL[r.stage] || r.stage },
+    { label: 'units', get: r => r.qty }, { label: 'unit_cost_usd', get: r => r.unit_cost }, { label: 'value_at_cost_usd', get: r => r.value_cost },
+    { label: 'unit_selling_price_usd', get: r => r.unit_retail }, { label: 'value_at_selling_price_usd', get: r => r.value_retail },
+    { label: 'stock_source', get: r => STOCK_FEED_LABEL[r.feed] || r.feed }, { label: 'stock_updated', get: r => r.stock_as_of }], rows);
+
+  return RC('div', { className: "flex-1 overflow-auto p-6" },
+    RC('div', { className: "flex items-end justify-between mb-4" },
+      RC('div', null,
+        RC('button', { onClick: onBack, className: "disp text-xs text-slateblue hover:text-ink mb-1" }, '← Back to stock'),
+        RC('h1', { className: "disp text-2xl font-bold" }, "Inventory value reports"),
+        RC('div', { className: "text-sm text-metal" }, "A snapshot of stock on hand + on order is saved automatically at the end of each month (23:50 UTC on the last day). Pick a date to see the value by warehouse, brand and category, or download it.")),
+      canTake && RC('button', { onClick: takeNow, disabled: busy, className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy disabled:opacity-50" }, busy ? 'Saving…' : 'Take snapshot now')),
+    err && RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2 mb-4" }, err),
+    msg && RC('div', { className: "bg-success/10 text-success text-sm px-4 py-2 mb-4" }, msg),
+    list == null ? RC('div', { className: "text-metal disp text-center py-6" }, 'Loading reports…') :
+    list.length === 0 ? RC('div', { className: "border border-dashed border-line bg-white px-6 py-8 text-center text-metal" }, 'No snapshots yet. The first one is saved automatically at month end.') :
+    RC(React.Fragment, null,
+      RC('div', { className: "flex flex-wrap items-center gap-2 mb-4" },
+        RC('span', { className: "disp text-xs text-metal" }, 'Snapshot'),
+        RC('select', { value: date, onChange: e => setDate(e.target.value), className: "border border-line bg-white px-2 py-1.5 text-sm" },
+          list.map(x => RC('option', { key: x.snapshot_date, value: x.snapshot_date }, stockDateLabel(x.snapshot_date) + (x.taken_by ? ' · ' + x.taken_by : '')))),
+        rows && RC('button', { onClick: dlSummary, className: "disp text-xs border border-line bg-white px-3 py-1.5 hover:bg-imgbg" }, 'Download summary (CSV)'),
+        rows && RC('button', { onClick: dlLines, className: "disp text-xs border border-line bg-white px-3 py-1.5 hover:bg-imgbg" }, 'Download SKU lines (CSV)'),
+        sumRow && RC('span', { className: "text-xs text-metal" }, 'Saved ' + new Date(sumRow.taken_at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))),
+      sumRow && RC('div', { className: "grid grid-cols-3 gap-3 mb-4" },
+        RC(PoTile, { label: "On hand (cost)", value: money(sumRow.on_hand_cost), sub: num(sumRow.on_hand_units) + ' units · ' + money(sumRow.on_hand_retail) + ' at selling price' + (prev ? ' · ' + delta(sumRow.on_hand_cost, prev.on_hand_cost) + ' vs ' + stockDateLabel(prev.snapshot_date) : '') }),
+        RC(PoTile, { label: "On order (cost)", value: money(sumRow.on_order_cost), sub: num(sumRow.on_order_units) + ' units · from PO prices' + (prev ? ' · ' + delta(sumRow.on_order_cost, prev.on_order_cost) + ' vs ' + stockDateLabel(prev.snapshot_date) : '') }),
+        RC(PoTile, { label: "Total inventory (cost)", value: money(Number(sumRow.on_hand_cost || 0) + Number(sumRow.on_order_cost || 0)), sub: money(Number(sumRow.on_hand_retail || 0) + Number(sumRow.on_order_retail || 0)) + ' at selling price' })),
+      sumRow && (missing.length > 0 || Number(sumRow.on_hand_units_no_cost) > 0) && RC('div', { className: "bg-warn/10 border-l-4 border-l-warn text-sm px-4 py-2 mb-4" },
+        missing.length > 0 && RC('div', null, 'Not included in on hand (no stock feed yet on this date): ' + missing.join(', ') + '.'),
+        Number(sumRow.on_hand_units_no_cost) > 0 && RC('div', null, num(sumRow.on_hand_units_no_cost) + ' units on hand have no unit cost, so they count as $0 at cost. See the SKU lines download.')),
+      !agg ? RC('div', { className: "text-metal disp text-center py-6" }, 'Loading…') :
+      RC('div', { className: "grid grid-cols-2 gap-4" },
+        RC('div', null,
+          table('On hand by warehouse', agg.ohLoc),
+          table('On hand by brand', agg.ohBrand),
+          table('On hand by brand and category', agg.ohCat)),
+        RC('div', null,
+          table('On order by destination', agg.ooLoc, 'open PO lines'),
+          table('On order by stage', agg.ooStage),
+          table('On order by brand and category', agg.ooCat)))));
+}
+
+function Stock({ profile, onOpenPo }) {
   const [d, setD] = useState(null);
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState(null);
@@ -6630,12 +6783,13 @@ function Stock({ onOpenPo }) {
   const [loc, setLoc] = useState('');
   const [cat, setCat] = useState('');
   const [scope, setScope] = useState('live');
-  const [flag, setFlag] = useState(DEEP_LINK.flag || '');
+  const [flag, setFlag] = useState(DEEP_LINK.flag && DEEP_LINK.flag !== 'reports' ? DEEP_LINK.flag : '');
   const [show, setShow] = useState('units');
   const [sort, setSort] = useState('best');
   const [group, setGroup] = useState('sku');
   const [open, setOpen] = useState(null);
   const [upload, setUpload] = useState(false);
+  const [reports, setReports] = useState(DEEP_LINK.flag === 'reports');
 
   const load = useCallback(async () => {
     try {
@@ -6780,6 +6934,7 @@ function Stock({ onOpenPo }) {
 
   if (err) return RC('div', { className: "flex-1 p-6" }, RC('div', { className: "bg-error/10 text-error text-sm px-4 py-2" }, err));
   if (!m) return RC('div', { className: "flex-1 p-6 text-metal disp text-center" }, "Loading stock…");
+  if (reports) return RC(StockReports, { profile, locs: m.locs, onBack: () => setReports(false) });
 
   const anyStock = m.rows.some(r => r.total > 0);
   const cols = anyStock ? m.locs.filter(l => m.rows.some(r => r.oh[l.code])) : m.locs;
@@ -6805,7 +6960,9 @@ function Stock({ onOpenPo }) {
       RC('div', null,
         RC('h1', { className: "disp text-2xl font-bold" }, "Stock"),
         RC('div', { className: "text-sm text-metal" }, "Stock in each warehouse, plus what is coming from open POs, stage by stage.")),
-      RC('button', { onClick: () => setUpload(true), className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy" }, "Upload stock file")),
+      RC('div', { className: "flex gap-2" },
+        RC('button', { onClick: () => setReports(true), className: "disp text-sm font-semibold border border-ink bg-white px-4 py-2 hover:bg-imgbg" }, "Inventory value reports"),
+        RC('button', { onClick: () => setUpload(true), className: "disp text-sm font-semibold bg-ink text-bone px-4 py-2 hover:bg-navy" }, "Upload stock file"))),
     msg && RC('div', { className: "text-sm px-4 py-2 mb-4 " + (msg.tone === 'error' ? 'bg-error/10 text-error' : 'bg-success/10 text-success') }, msg.text),
     // Feed status per warehouse
     RC('div', { className: "grid grid-cols-6 gap-2 mb-4" }, m.locs.map(l => {
